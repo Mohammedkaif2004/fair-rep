@@ -1,0 +1,4148 @@
+Directory structure:
+└── methedology/
+    ├── readme.md
+    ├── train_svd_cosine_celeba.py
+    ├── train_svd_cosine_coco.py
+    ├── train_svd_cosine_fbmnist.py
+    ├── data/
+    │   ├── __init__.py
+    │   ├── biased_mnist.py
+    │   ├── celeba_org.py
+    │   └── coco_dataloader2.py
+    ├── datasets/
+    │   ├── __init__.py
+    │   └── utils.py
+    └── utils/
+        ├── __init__.py
+        ├── logging.py
+        └── utils.py
+
+================================================
+FILE: readme.md
+================================================
+# methedology — SVD+Cosine Debiasing
+
+## Project Structure
+
+```
+methedology/
+├── train_svd_cosine_celeba.py      # CelebA training script
+├── train_svd_cosine_coco.py        # MS-COCO training script
+├── train_svd_cosine_fbmnist.py     # Coloured-MNIST training script
+│
+├── data/
+│   ├── __init__.py
+│   ├── biased_mnist.py             # Colour-MNIST dataset
+│   ├── celeba_org.py               # CelebA dataset loader
+│   └── coco_dataloader2.py         # COCO gender-bias dataset
+│
+├── utils/
+│   ├── __init__.py
+│   ├── logging.py                  # Logging setup
+│   └── utils.py                    # Metrics, meters, checkpoint helpers
+│
+└── datasets/
+    ├── __init__.py
+    └── utils.py                    # TwoCropTransform, confusion matrix helpers
+```
+
+## Dataset Paths
+
+| Dataset      | Path |
+|--------------|------|
+| CelebA       | Auto-downloaded via WILDS to `./data/celeba_wilds` (or pass `--img_dir` / `--csv_path` to override) |
+| MS-COCO      | `/home/lossfunc/coco`  (fixed default, override with `--root_dir`) |
+| Colour-MNIST | `../data/biased_mnist` (override with `--data_root`); downloads automatically via torchvision |
+
+## Usage
+
+### CelebA (auto-download via WILDS)
+```bash
+# Install WILDS first if needed:
+pip install wilds
+
+python train_svd_cosine_celeba.py \
+    --data_dir ./data/celeba_wilds \
+    --epochs 20 --bs 128 --lr 1e-3 \
+    --tau 0.12 --decay_factor 0.96 --tau_cos 0.1 \
+    --seed 1 --exp_name run1
+```
+
+If you already have CelebA downloaded, skip WILDS and point directly:
+```bash
+python train_svd_cosine_celeba.py \
+    --img_dir /path/to/img_align_celeba \
+    --csv_path /path/to/list_attr_celeba.txt \
+    --epochs 20 --seed 1 --exp_name run1
+```
+
+### MS-COCO
+```bash
+python train_svd_cosine_coco.py \
+    --root_dir /home/lossfunc/coco \
+    --epochs 50 --bs 128 --lr 1e-4 \
+    --tau 0.12 --decay_factor 0.96 --tau_cos 0.1 \
+    --decay_epochs 20 35 \
+    --seed 42 --exp_name run1
+```
+
+### Colour-MNIST
+```bash
+python train_svd_cosine_fbmnist.py \
+    --corr1 0.99 --corr2 0.99 \
+    --epochs 80 --bs 128 --lr 1e-3 \
+    --tau 0.12 --decay_factor 0.96 --tau_cos 0.1 \
+    --seed 1 --exp_name run1
+```
+
+## What was fixed
+
+1. **`sys.path`**: All three train scripts now use `_REPO_ROOT = Path(__file__).resolve().parent` and insert that, so `data.*`, `utils.*`, `datasets.*` all resolve correctly regardless of where you run from.
+
+2. **`datasets/utils.py`** (new file): `biased_mnist.py` and `celeba_org.py` both `from datasets.utils import ...`. This module was missing — it now provides `TwoCropTransform`, `get_confusion_matrix`, `get_unsup_confusion_matrix`.
+
+3. **`coco_dataloader2.py`**: `create_dataloader()` was missing the `num_workers` parameter that the COCO train script passes. Added and threaded through to `DataLoader`. Also added proper ImageNet normalisation to the COCO transform (was missing in original).
+
+4. **COCO path**: Default `--root_dir` is now `/home/lossfunc/coco` as requested.
+
+5. **CelebA auto-download**: `train_svd_cosine_celeba.py` uses WILDS to download CelebA automatically. Pass `--img_dir` + `--csv_path` to skip if already downloaded.
+
+6. **`__init__.py` files**: Added to `data/`, `utils/`, `datasets/` so Python treats them as packages.
+
+7. **Minor**: Fixed the `split` variable name clash in `get_color_mnist` (`split_n` instead of reusing `split`); fixed `sep="\s+"` deprecation warning in pandas (`sep=r"\s+"`).
+
+
+================================================
+FILE: train_svd_cosine_celeba.py
+================================================
+# """
+# =============================================================================
+#  train_svd_cosine_celeba.py
+#  SVD Neuron Suppression + Cosine Similarity Classifier
+#  for CelebA — Male Classification with Two Bias Attributes
+
+#  Target  : Male  (0 = Female, 1 = Male)
+#  Bias 1  : Wearing_Lipstick
+#  Bias 2  : Heavy_Makeup
+
+#  Exact GMBM evaluation protocol (celeba/train_celeba_org.py):
+#    • Same ResNet18Cosine backbone (identical extractor to GMBM's ResNet18,
+#      only the final nn.Linear(512,2) head replaced by CosineClassifier)
+#    • WILDS official splits: train / val / test
+#      (list_eval_partition.csv: 0=train, 1=val, 2=test)
+#    • Same MultiDimAverageMeter(dims=(2,2)) → get_mean() for per-cell accs
+#    • Same best-model tracking: best_val, best_test
+#    • Same GMBM acc terminology:
+#        acc_skew  = acc on diagonal cells (label == bias) → BIAS-ALIGNED
+#        acc_align = acc on off-diagonal   (label != bias) → BIAS-CONFLICTING
+#    • MABA (base / weighted / threshold), SBA fully reported at the end
+
+#  After training, saves JSON:
+#    metrics/final_summary.json — per-group acc (unbiased, conflicting),
+#                                  MABA (avg, var, weighted, min) for
+#                                  val and test, plus SBA metric.
+
+#  Usage:
+#    # Download only:
+#    python train_svd_cosine_celeba.py --download_only \
+#        --data_dir ./data/celeba_wilds
+
+#    # Train:
+#    python train_svd_cosine_celeba.py \
+#        --data_dir ./data/celeba_wilds \
+#        --epochs 20 --bs 512 --lr 1e-3 \
+#        --tau 0.12 --decay_factor 0.96 --tau_cos 0.1 \
+#        --seed 1 --exp_name run1
+
+#  Output: Results-svd-cosine-celeba/<exp_name>/
+# =============================================================================
+# """
+
+# import argparse
+# import datetime
+# import json
+# import logging
+# import os
+# import sys
+# import time
+# from copy import deepcopy
+# from pathlib import Path
+
+# import numpy as np
+# import pandas as pd
+# import torch
+# import torch.nn as nn
+# import torch.nn.functional as F
+# from torch import optim
+# from torch.utils.data import Dataset, DataLoader
+# from torchvision import transforms
+# from torchvision.models import resnet18
+# from PIL import Image
+
+# # ── repo-root on sys.path so `utils.*` resolves ──────────────────────────────
+# _REPO_ROOT = Path(__file__).resolve().parent
+# sys.path.insert(0, str(_REPO_ROOT))
+
+# from utils.logging import set_logging
+# from utils.utils import (
+#     AverageMeter,
+#     MultiDimAverageMeter,
+#     accuracy,
+#     compute_maba,
+#     compute_maba_weighted,
+#     compute_maba_threshold,
+#     compute_sba,
+#     load_model,
+#     pretty_dict,
+#     save_model,
+#     set_seed,
+# )
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 0.  CelebA WILDS download + CSV parsing
+# #     Mirrors celeba2.py exactly — reads list_attr_celeba.csv and
+# #     list_eval_partition.csv (WILDS official splits: 0=train 1=val 2=test)
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# def download_celeba_wilds(wilds_root: str) -> str:
+#     """
+#     Download CelebA via WILDS (skips if already present).
+#     Returns path to the celebA_v1.0 directory.
+#     """
+#     try:
+#         from wilds import get_dataset
+#     except ImportError:
+#         raise ImportError(
+#             "WILDS is not installed.  Run:  pip install wilds"
+#         )
+
+#     wilds_root = Path(wilds_root)
+#     wilds_root.mkdir(parents=True, exist_ok=True)
+#     logging.info(f"[WILDS] Downloading / verifying CelebA under {wilds_root} …")
+#     get_dataset(dataset="celebA", root_dir=str(wilds_root), download=True)
+
+#     celeba_dir = wilds_root / "celebA_v1.0"
+#     if not celeba_dir.is_dir():
+#         raise FileNotFoundError(
+#             f"Expected CelebA directory at {celeba_dir} — WILDS download may have failed."
+#         )
+#     logging.info(f"[WILDS] CelebA ready at: {celeba_dir}")
+#     return str(celeba_dir)
+
+
+# def _build_split_df(celeba_dir: str) -> pd.DataFrame:
+#     """
+#     Returns a DataFrame with columns:
+#         image_id | Male | Wearing_Lipstick | Heavy_Makeup | split
+#     split: 0=train, 1=val, 2=test  (WILDS official)
+
+#     Mirrors celeba2.py's _build_split_df() exactly.
+#     """
+#     attr_path  = os.path.join(celeba_dir, "list_attr_celeba.csv")
+#     split_path = os.path.join(celeba_dir, "list_eval_partition.csv")
+
+#     # Fallback: WILDS sometimes ships .txt versions
+#     if not os.path.exists(attr_path):
+#         attr_path  = os.path.join(celeba_dir, "list_attr_celeba.txt")
+#         attrs = pd.read_csv(attr_path, sep=r"\s+", skiprows=1)
+#         attrs.index.name = "image_id"
+#         attrs = attrs.reset_index()
+#     else:
+#         attrs = pd.read_csv(attr_path)
+
+#     if not os.path.exists(split_path):
+#         split_path = os.path.join(celeba_dir, "list_eval_partition.txt")
+#         splits = pd.read_csv(split_path, sep=r"\s+",
+#                              header=None, names=["image_id", "split"])
+#     else:
+#         splits = pd.read_csv(split_path)
+
+#     attrs.columns  = attrs.columns.str.strip()
+#     splits.columns = splits.columns.str.strip()
+
+#     if "partition" in splits.columns:
+#         splits = splits.rename(columns={"partition": "split"})
+
+#     fn_col_a = "image_id" if "image_id" in attrs.columns  else attrs.columns[0]
+#     fn_col_s = "image_id" if "image_id" in splits.columns else splits.columns[0]
+#     attrs  = attrs.rename(columns={fn_col_a: "image_id"})
+#     splits = splits.rename(columns={fn_col_s: "image_id"})
+
+#     df = pd.merge(attrs, splits, on="image_id", how="inner")
+
+#     # Binarise {-1, 1} → {0, 1}
+#     for col in ["Male", "Wearing_Lipstick", "Heavy_Makeup"]:
+#         df[col] = df[col].apply(lambda v: 1 if int(v) > 0 else 0)
+
+#     return df[["image_id", "Male", "Wearing_Lipstick", "Heavy_Makeup", "split"]]
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 1.  Dataset — WILDS official train / val / test splits
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# class CelebAMaleDataset(Dataset):
+#     """
+#     CelebA dataset returning:
+#         img, label (Male), bias1 (Wearing_Lipstick), bias2 (Heavy_Makeup), image_id
+#     Uses WILDS official splits.
+#     """
+#     SPLIT_ID = {"train": 0, "val": 1, "test": 2}
+
+#     def __init__(self, df: pd.DataFrame, celeba_dir: str,
+#                  split: str, transform=None):
+#         sid = self.SPLIT_ID[split]
+#         sub = df[df["split"] == sid].reset_index(drop=True)
+
+#         self.celeba_dir  = celeba_dir
+#         self.transform   = transform
+#         self.image_ids   = sub["image_id"].values
+#         self.labels      = sub["Male"].values.astype(np.int64)
+#         self.bias_lip    = sub["Wearing_Lipstick"].values.astype(np.int64)
+#         self.bias_makeup = sub["Heavy_Makeup"].values.astype(np.int64)
+
+#         n = len(self.labels)
+#         logging.info(
+#             f"  [{split.upper():5s}]  n={n:,}  "
+#             f"Male={self.labels.sum():,}  "
+#             f"Female={(self.labels==0).sum():,}  "
+#             f"Lipstick={self.bias_lip.sum():,}  "
+#             f"Makeup={self.bias_makeup.sum():,}"
+#         )
+
+#     def __len__(self):
+#         return len(self.labels)
+
+#     def __getitem__(self, idx):
+#         img_path = os.path.join(
+#             self.celeba_dir, "img_align_celeba", self.image_ids[idx]
+#         )
+#         img = Image.open(img_path).convert("RGB")
+#         if self.transform:
+#             img = self.transform(img)
+#         return (
+#             img,
+#             int(self.labels[idx]),
+#             int(self.bias_lip[idx]),
+#             int(self.bias_makeup[idx]),
+#         )
+
+
+# def build_dataloaders(celeba_dir: str, opt):
+#     """
+#     Build train / val / test DataLoaders using WILDS official splits.
+#     Same transforms as GMBM's celeba_org.py.
+#     """
+#     df = _build_split_df(celeba_dir)
+
+#     transform_train = transforms.Compose([
+#         transforms.Resize((opt.precrop, opt.precrop)),
+#         transforms.RandomCrop(opt.crop),
+#         transforms.RandomHorizontalFlip(),
+#         transforms.ToTensor(),
+#         transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+#     ])
+#     transform_eval = transforms.Compose([
+#         transforms.Resize((opt.crop, opt.crop)),
+#         transforms.ToTensor(),
+#         transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+#     ])
+
+#     logging.info("Dataset split statistics:")
+#     train_ds = CelebAMaleDataset(df, celeba_dir, "train", transform_train)
+#     val_ds   = CelebAMaleDataset(df, celeba_dir, "val",   transform_eval)
+#     test_ds  = CelebAMaleDataset(df, celeba_dir, "test",  transform_eval)
+
+#     kw = dict(num_workers=opt.num_workers, pin_memory=True)
+#     train_loader = DataLoader(train_ds, batch_size=opt.bs, shuffle=True,
+#                               drop_last=True, **kw)
+#     val_loader   = DataLoader(val_ds,   batch_size=opt.bs, shuffle=False, **kw)
+#     test_loader  = DataLoader(test_ds,  batch_size=opt.bs, shuffle=False, **kw)
+
+#     return train_loader, val_loader, test_loader
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 2.  CLI
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# def parse_option():
+#     p = argparse.ArgumentParser(
+#         description="SVD+Cosine Debiasing — CelebA Male Classification"
+#     )
+#     p.add_argument("--exp_name",   type=str,   default="test")
+#     p.add_argument("--gpu",        type=int,   default=0)
+#     p.add_argument("--seed",       type=int,   default=1)
+#     p.add_argument("--print_freq", type=int,   default=300)
+#     p.add_argument("--save_freq",  type=int,   default=200)
+#     # Data
+#     p.add_argument("--data_dir",   type=str,   default="./data/celeba_wilds",
+#                    help="Root folder where WILDS will download CelebA")
+#     p.add_argument("--download_only", action="store_true",
+#                    help="Download dataset then exit")
+#     p.add_argument("--precrop",    type=int,   default=256)
+#     p.add_argument("--crop",       type=int,   default=224)
+#     # Training
+#     p.add_argument("--epochs",     type=int,   default=20)
+#     p.add_argument("--bs",         type=int,   default=128)
+#     p.add_argument("--lr",         type=float, default=1e-3)
+#     p.add_argument("--weight_decay", type=float, default=1e-4)
+#     p.add_argument("--num_workers",type=int,   default=4)
+#     p.add_argument("--decay_epochs", type=int, nargs="+", default=None,
+#                    help="LR decay epochs (default: [epochs//3, epochs*2//3])")
+#     # SVD
+#     p.add_argument("--tau",          type=float, default=0.12)
+#     p.add_argument("--decay_factor", type=float, default=0.96)
+#     # Cosine
+#     p.add_argument("--tau_cos",    type=float, default=0.1)
+#     p.add_argument("--learn_tau",  action="store_true")
+
+#     opt = p.parse_args()
+#     os.environ["CUDA_VISIBLE_DEVICES"] = str(opt.gpu)
+
+#     if opt.decay_epochs is None:
+#         opt.decay_epochs = [opt.epochs // 3, opt.epochs * 2 // 3]
+
+#     return opt
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 3.  Model: ResNet18 + CosineClassifier
+# #     Identical structure to digest's train_svd_cosine_celeba.py
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# class CosineClassifier(nn.Module):
+#     """logit_y = cos(W_y, z) / τ  — replaces nn.Linear(512, 2)"""
+
+#     def __init__(self, in_features: int, num_classes: int,
+#                  tau: float = 0.1, learn_tau: bool = False):
+#         super().__init__()
+#         self.weight = nn.Parameter(torch.empty(num_classes, in_features))
+#         nn.init.xavier_uniform_(self.weight)
+#         if learn_tau:
+#             self.log_tau   = nn.Parameter(torch.tensor(float(np.log(tau))))
+#             self.learn_tau = True
+#         else:
+#             self.register_buffer("tau_val", torch.tensor(tau))
+#             self.learn_tau = False
+
+#     @property
+#     def tau(self):
+#         if self.learn_tau:
+#             return torch.clamp(self.log_tau.exp(), min=1e-3, max=10.0)
+#         return self.tau_val
+
+#     def forward(self, z):
+#         W_n = F.normalize(self.weight, p=2, dim=1)
+#         z_n = F.normalize(z,           p=2, dim=1)
+#         return (z_n @ W_n.T) / self.tau
+
+
+# class ResNet18Cosine(nn.Module):
+#     """
+#     Identical extractor to GMBM's ResNet18 (models/resnet.py).
+#     Only nn.Linear(512, num_classes) replaced by CosineClassifier.
+#     forward() returns (logits, out) — same signature as GMBM's ResNet18.
+#     """
+
+#     def __init__(self, num_classes: int = 2, pretrained: bool = True,
+#                  tau: float = 0.1, learn_tau: bool = False):
+#         super().__init__()
+#         base     = resnet18(pretrained=pretrained)
+#         modules  = list(base.children())[:-1]
+#         self.extractor   = nn.Sequential(*modules)
+#         self.embed_size  = 512
+#         self.num_classes = num_classes
+#         self.fc = CosineClassifier(self.embed_size, num_classes,
+#                                    tau=tau, learn_tau=learn_tau)
+#         logging.info(
+#             f"ResNet18Cosine — num_classes={num_classes} pretrained={pretrained} "
+#             f"tau_cos={tau} learn_tau={learn_tau}"
+#         )
+
+#     def forward(self, x):
+#         out = self.extractor(x).squeeze(-1).squeeze(-1)   # (B, 512)
+#         out.requires_grad_(True)
+#         logits = self.fc(out)
+#         return logits, out
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 4.  SVD Suppression
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# @torch.no_grad()
+# def svd_suppress(fc_weight: torch.Tensor, Z: torch.Tensor,
+#                  tau: float, decay_factor: float) -> int:
+#     Z_np = Z.float().cpu().numpy()
+#     Z_c  = Z_np - Z_np.mean(axis=0, keepdims=True)
+#     _, S, Vt    = np.linalg.svd(Z_c, full_matrices=False)
+#     V           = Vt.T
+#     n_dirs      = max(1, int(np.ceil(tau * len(S))))
+#     top_idx     = np.argsort(S)[::-1][:n_dirs]
+#     bias_scores = np.linalg.norm(V[:, top_idx], axis=1)
+#     threshold   = np.percentile(bias_scores, 100.0 * (1.0 - tau))
+#     high_bias   = np.where(bias_scores >= threshold)[0]
+#     fc_weight[:, high_bias] *= decay_factor
+#     return int(len(high_bias))
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 5.  Training loop
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# def train(train_loader, model, criterion, optimizer, opt):
+#     model.train()
+#     avg_loss     = AverageMeter()
+#     n_suppressed = AverageMeter()
+
+#     for images, labels, biases, biases2 in train_loader:
+#         optimizer.zero_grad()
+#         images = images.cuda()
+#         labels = torch.as_tensor(labels, dtype=torch.long, device="cuda")
+#         bsz    = labels.shape[0]
+
+#         logits, features = model(images)
+#         loss = criterion(logits, labels)
+#         loss.backward()
+#         optimizer.step()
+
+#         # SVD suppression (post gradient step)
+#         n_sup = svd_suppress(
+#             model.fc.weight.data, features.detach(),
+#             tau=opt.tau, decay_factor=opt.decay_factor
+#         )
+#         avg_loss.update(loss.item(), bsz)
+#         n_suppressed.update(n_sup, 1)
+
+#     return avg_loss.avg, n_suppressed.avg
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 6.  Validation — exact GMBM protocol for CelebA
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# def validate(val_loader, model):
+#     """
+#     Returns (top1_acc, acc_matrix_bias1, acc_matrix_bias2).
+#     Identical to GMBM's validate() in celeba/train_celeba_org.py.
+
+#     MultiDimAverageMeter(dims=(2,2)).get_mean() returns the full 2×2 matrix.
+#     GMBM terminology:
+#       acc_skew  = diagonal (label==bias)  → BIAS-ALIGNED accuracy
+#       acc_align = off-diagonal            → BIAS-CONFLICTING accuracy
+#     """
+#     model.eval()
+#     top1   = AverageMeter()
+#     meter1 = MultiDimAverageMeter(dims=(2, 2))
+#     meter2 = MultiDimAverageMeter(dims=(2, 2))
+
+#     with torch.no_grad():
+#         for images, labels, biases, biases2 in val_loader:
+#             images  = images.cuda()
+#             labels  = torch.as_tensor(labels,  dtype=torch.long, device="cuda")
+#             biases  = torch.as_tensor(biases,  dtype=torch.long, device="cuda")
+#             biases2 = torch.as_tensor(biases2, dtype=torch.long)
+#             bsz     = labels.shape[0]
+
+#             output, _ = model(images)
+#             preds     = output.argmax(dim=1)
+
+#             (acc1,) = accuracy(output, labels, topk=(1,))
+#             top1.update(acc1[0], bsz)
+
+#             corrects = (preds == labels).long()
+#             meter1.add(corrects.cpu(),
+#                        torch.stack([labels.cpu(), biases.cpu()], dim=1))
+#             meter2.add(corrects.cpu(),
+#                        torch.stack([labels.cpu(), biases2.cpu()], dim=1))
+
+#     return top1.avg, meter1.get_mean(), meter2.get_mean()
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 7.  Full evaluation — all metrics including MABA and SBA
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# @torch.no_grad()
+# def full_evaluate(model, train_loader, eval_loader, device, split_name="test"):
+#     """
+#     Computes all metrics for a given split:
+#       • Overall accuracy
+#       • Per-group accuracy (4 cells × 2 bias attrs)
+#       • Unbiased acc (mean of 4 cells) for each bias attr
+#       • Bias-aligned acc (diagonal) and bias-conflicting acc (off-diagonal)
+#       • MABA: base (avg + var), weighted (avg + var), min-group
+#       • SBA
+#     """
+#     model.eval()
+
+#     # ── Collect train attributes (for MABA train-distribution baseline) ──
+#     tr_labels, tr_b1, tr_b2 = [], [], []
+#     for _, lbl, b1, b2 in train_loader:
+#         tr_labels.extend(np.asarray(lbl))
+#         tr_b1.extend(np.asarray(b1))
+#         tr_b2.extend(np.asarray(b2))
+#     tr_labels = np.array(tr_labels, dtype=np.int64)
+#     tr_b1     = np.array(tr_b1,     dtype=np.int64)
+#     tr_b2     = np.array(tr_b2,     dtype=np.int64)
+
+#     # ── Collect eval predictions ─────────────────────────────────────────
+#     ev_preds, ev_labels, ev_b1, ev_b2 = [], [], [], []
+#     for images, labels, b1, b2 in eval_loader:
+#         images = images.to(device)
+#         logits, _ = model(images)
+#         preds = logits.argmax(dim=1).cpu().numpy()
+#         ev_preds.extend(preds)
+#         ev_labels.extend(np.asarray(labels))
+#         ev_b1.extend(np.asarray(b1))
+#         ev_b2.extend(np.asarray(b2))
+
+#     preds  = np.array(ev_preds,  dtype=np.int64)
+#     labels = np.array(ev_labels, dtype=np.int64)
+#     b1     = np.array(ev_b1,     dtype=np.int64)
+#     b2     = np.array(ev_b2,     dtype=np.int64)
+
+#     overall = float((preds == labels).mean() * 100)
+
+#     # ── Per-cell breakdown via MultiDimAverageMeter ───────────────────────
+#     meter1 = MultiDimAverageMeter(dims=(2, 2))
+#     meter2 = MultiDimAverageMeter(dims=(2, 2))
+#     correct_arr = torch.tensor((preds == labels).astype(np.int64))
+#     labels_t = torch.tensor(labels)
+#     b1_t     = torch.tensor(b1)
+#     b2_t     = torch.tensor(b2)
+#     meter1.add(correct_arr, torch.stack([labels_t, b1_t], dim=1))
+#     meter2.add(correct_arr, torch.stack([labels_t, b2_t], dim=1))
+#     acc_mat1 = meter1.get_mean()
+#     acc_mat2 = meter2.get_mean()
+
+#     # GMBM-style naming
+#     eye_tsr = torch.eye(2)
+#     acc_skew1  = acc_mat1[eye_tsr > 0.0].mean().item() * 100   # bias-aligned
+#     acc_align1 = acc_mat1[eye_tsr == 0.0].mean().item() * 100  # bias-conflicting
+#     acc_skew2  = acc_mat2[eye_tsr > 0.0].mean().item() * 100
+#     acc_align2 = acc_mat2[eye_tsr == 0.0].mean().item() * 100
+#     unbiased1  = acc_mat1.mean().item() * 100
+#     unbiased2  = acc_mat2.mean().item() * 100
+
+#     # ── Per-group breakdown (4 cells per bias attribute) ──────────────────
+#     correct = (preds == labels)
+#     group_accs = {}
+#     for attr_name, attr in [("Wearing_Lipstick", b1), ("Heavy_Makeup", b2)]:
+#         for lbl in [0, 1]:
+#             for a in [0, 1]:
+#                 mask = (labels == lbl) & (attr == a)
+#                 n_   = int(mask.sum())
+#                 acc_ = float(correct[mask].mean()) * 100 if n_ > 0 else float("nan")
+#                 group_accs[f"{attr_name}/label{lbl}_attr{a}"] = {
+#                     "acc": acc_, "n": n_
+#                 }
+
+#     # ── MABA (base) ───────────────────────────────────────────────────────
+#     maba_avg, maba_var, n_grp = compute_maba(
+#         preds, tr_labels, tr_b1, tr_b2, labels, b1, b2)
+
+#     # ── MABA (weighted) ───────────────────────────────────────────────────
+#     maba_w_avg, maba_w_var = compute_maba_weighted(
+#         preds, tr_labels, tr_b1, tr_b2, labels, b1, b2)
+
+#     # ── MABA (threshold / min-support=5) ─────────────────────────────────
+#     maba_t_avg, maba_t_var = compute_maba_threshold(
+#         preds, tr_labels, tr_b1, tr_b2, labels, b1, b2, min_support=5)
+
+#     # ── Worst-group (min over 4 cells × 2 attrs) ─────────────────────────
+#     all_cell_accs = [v["acc"] for v in group_accs.values()
+#                      if not np.isnan(v["acc"])]
+#     worst_group = float(min(all_cell_accs)) if all_cell_accs else float("nan")
+
+#     # ── SBA ───────────────────────────────────────────────────────────────
+#     sba, _ = compute_sba(preds, labels, b1, b2)
+
+#     return {
+#         "split":           split_name,
+#         "overall_acc":     overall,
+#         "worst_group_acc": worst_group,
+#         # Bias-1 (Wearing_Lipstick)
+#         "unbiased_acc_1":  unbiased1,
+#         "acc_skew1":       acc_skew1,
+#         "acc_align1":      acc_align1,
+#         # Bias-2 (Heavy_Makeup)
+#         "unbiased_acc_2":  unbiased2,
+#         "acc_skew2":       acc_skew2,
+#         "acc_align2":      acc_align2,
+#         # Per-group cells
+#         "group_accs":      group_accs,
+#         # MABA (base)
+#         "maba_avg":        maba_avg,
+#         "maba_var":        maba_var,
+#         "maba_n_groups":   n_grp,
+#         # MABA (weighted)
+#         "maba_weighted_avg": maba_w_avg,
+#         "maba_weighted_var": float(maba_w_var) if not np.isnan(float(maba_w_var)) else None,
+#         # MABA (min / threshold, min_support=5)
+#         "maba_min_avg":    maba_t_avg,
+#         "maba_min_var":    maba_t_var,
+#         # SBA
+#         "sba":             sba,
+#     }
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 8.  JSON save helper
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# def save_json(obj, path: str):
+#     Path(path).parent.mkdir(parents=True, exist_ok=True)
+
+#     def _serial(x):
+#         if isinstance(x, (np.floating, float)):
+#             return None if np.isnan(x) else float(x)
+#         if isinstance(x, (np.integer, int)):
+#             return int(x)
+#         if isinstance(x, np.ndarray):
+#             return x.tolist()
+#         return str(x)
+
+#     with open(path, "w") as f:
+#         json.dump(obj, f, indent=2, default=_serial)
+#     logging.info(f"  [JSON] Saved → {path}")
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # 9.  main()
+# # ══════════════════════════════════════════════════════════════════════════════
+
+# def main():
+#     opt = parse_option()
+
+#     exp_name = (
+#         f"svd-cosine-celeba_org-{opt.exp_name}"
+#         f"-lr{opt.lr}-bs{opt.bs}-seed{opt.seed}"
+#         f"-tau{opt.tau}-decay{opt.decay_factor}-taucos{opt.tau_cos}"
+#     )
+#     opt.exp_name = exp_name
+
+#     output_dir = f"Results-svd-cosine-celeba/{exp_name}"
+#     save_path  = Path(output_dir)
+#     save_path.mkdir(parents=True, exist_ok=True)
+#     (save_path / "checkpoints").mkdir(parents=True, exist_ok=True)
+#     (save_path / "metrics"    ).mkdir(parents=True, exist_ok=True)
+
+#     set_logging(exp_name, "INFO", str(save_path))
+#     set_seed(opt.seed)
+#     logging.info(f"save_path: {save_path}")
+#     logging.info(
+#         f"Method: SVD+Cosine | "
+#         f"tau={opt.tau} decay={opt.decay_factor} tau_cos={opt.tau_cos}"
+#     )
+#     logging.info(f"LR decay epochs: {opt.decay_epochs}")
+
+#     np.set_printoptions(precision=3)
+#     torch.set_printoptions(precision=3)
+
+#     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+#     # ── Download CelebA via WILDS ─────────────────────────────────────────
+#     celeba_dir = download_celeba_wilds(opt.data_dir)
+
+#     if opt.download_only:
+#         logging.info("Download complete. Exiting (--download_only).")
+#         return
+
+#     # ── DataLoaders (WILDS official train / val / test splits) ───────────
+#     train_loader, val_loader, test_loader = build_dataloaders(celeba_dir, opt)
+
+#     # ── Model ─────────────────────────────────────────────────────────────
+#     model = ResNet18Cosine(
+#         num_classes=2, pretrained=True,
+#         tau=opt.tau_cos, learn_tau=opt.learn_tau
+#     ).to(device)
+
+#     criterion = nn.CrossEntropyLoss()
+#     optimizer = optim.Adam(model.parameters(),
+#                            lr=opt.lr, weight_decay=opt.weight_decay)
+#     scheduler = optim.lr_scheduler.MultiStepLR(
+#         optimizer, milestones=opt.decay_epochs, gamma=0.1
+#     )
+
+#     # ── Training ──────────────────────────────────────────────────────────
+#     # Best-model tracking: best_val (by unbiased acc-1), best_test
+#     best_accs   = {"val": 0.0, "test": 0.0}
+#     best_epochs = {"val": 0,   "test": 0}
+#     best_wts    = {"val": None, "test": None}
+#     all_epoch_recs = []
+#     start_time = time.time()
+#     eye_tsr    = torch.eye(2)
+
+#     for epoch in range(1, opt.epochs + 1):
+#         logging.info(
+#             f"\n{'═'*70}\n"
+#             f"EPOCH {epoch}/{opt.epochs}  |  LR = {scheduler.get_last_lr()[0]:.2e}"
+#         )
+
+#         avg_loss, n_sup_avg = train(train_loader, model, criterion, optimizer, opt)
+#         logging.info(
+#             f"  Train | Loss: {avg_loss:.4f}  "
+#             f"AvgSuppressedDims/batch: {n_sup_avg:.1f}  "
+#             f"tau_cos: {model.fc.tau.item():.4f}"
+#         )
+#         scheduler.step()
+
+#         stats = {"epoch": epoch}
+
+#         for key, loader in [("val", val_loader), ("test", test_loader)]:
+#             top1_acc, acc_ub1, acc_ub2 = validate(loader, model)
+
+#             ub1    = torch.mean(acc_ub1).item() * 100
+#             ub2    = torch.mean(acc_ub2).item() * 100
+#             skew1  = acc_ub1[eye_tsr > 0.0].mean().item() * 100
+#             align1 = acc_ub1[eye_tsr == 0.0].mean().item() * 100
+#             skew2  = acc_ub2[eye_tsr > 0.0].mean().item() * 100
+#             align2 = acc_ub2[eye_tsr == 0.0].mean().item() * 100
+
+#             stats[f"{key}/top1_acc"]      = top1_acc.item()
+#             stats[f"{key}/unbiased_acc1"] = ub1
+#             stats[f"{key}/unbiased_acc2"] = ub2
+#             stats[f"{key}/acc_skew1"]     = skew1
+#             stats[f"{key}/acc_align1"]    = align1
+#             stats[f"{key}/acc_skew2"]     = skew2
+#             stats[f"{key}/acc_align2"]    = align2
+
+#             logging.info(
+#                 f"  [{key.upper()}] "
+#                 f"top1={top1_acc.item():.2f}%  "
+#                 f"unbiased1={ub1:.2f}%  unbiased2={ub2:.2f}%  "
+#                 f"skew1={skew1:.2f}%  align1={align1:.2f}%"
+#             )
+
+#             # Best-model tracking (by unbiased acc-1)
+#             if ub1 > best_accs[key]:
+#                 best_accs[key]   = ub1
+#                 best_epochs[key] = epoch
+#                 best_wts[key]    = deepcopy(model.state_dict())
+#                 save_model(
+#                     model, optimizer, opt, epoch,
+#                     str(save_path / "checkpoints" / f"best_{key}.pth")
+#                 )
+#                 logging.info(
+#                     f"  ★ New best {key} unbiased acc-1: {ub1:.3f}% @ epoch {epoch}"
+#                 )
+
+#         all_epoch_recs.append(stats)
+#         elapsed = str(datetime.timedelta(seconds=int(time.time() - start_time)))
+#         logging.info(f"  Elapsed: {elapsed}")
+
+#     # ── Final comprehensive evaluation ────────────────────────────────────
+#     logging.info(f"\n{'═'*70}")
+#     logging.info(f"FINAL EVALUATION  |  Loading best_val model (epoch {best_epochs['val']})")
+
+#     if best_wts["val"] is not None:
+#         model.load_state_dict(best_wts["val"])
+
+#     final_results = {}
+#     for split_name, loader in [("val", val_loader), ("test", test_loader)]:
+#         res = full_evaluate(model, train_loader, loader, device, split_name)
+#         final_results[split_name] = res
+
+#         logging.info(f"\n{'─'*70}")
+#         logging.info(f"[FINAL] {split_name.upper()}")
+#         logging.info(f"  Overall Acc          : {res['overall_acc']:.4f}%")
+#         logging.info(f"  Worst-Group Acc      : {res['worst_group_acc']:.4f}%")
+#         logging.info(f"  --- Bias-1 (Wearing_Lipstick) ---")
+#         logging.info(f"  Unbiased Acc         : {res['unbiased_acc_1']:.4f}%")
+#         logging.info(f"  Bias-Aligned (skew)  : {res['acc_skew1']:.4f}%")
+#         logging.info(f"  Bias-Conflicting     : {res['acc_align1']:.4f}%")
+#         logging.info(f"  --- Bias-2 (Heavy_Makeup) ---")
+#         logging.info(f"  Unbiased Acc         : {res['unbiased_acc_2']:.4f}%")
+#         logging.info(f"  Bias-Aligned (skew)  : {res['acc_skew2']:.4f}%")
+#         logging.info(f"  Bias-Conflicting     : {res['acc_align2']:.4f}%")
+#         logging.info(f"  --- Per-Group Cells ---")
+#         for gk, gv in res["group_accs"].items():
+#             acc_s = f"{gv['acc']:.4f}%" if not np.isnan(gv["acc"]) else "N/A"
+#             logging.info(f"    {gk:<50s}: {acc_s}  (n={gv['n']:,})")
+#         logging.info(f"  --- MABA ---")
+#         logging.info(f"  MABA base    : avg={res['maba_avg']:.4f}  var={res['maba_var']:.4f}  n={res['maba_n_groups']}")
+#         logging.info(f"  MABA weighted: avg={res['maba_weighted_avg']:.4f}")
+#         logging.info(f"  MABA min(t=5): avg={res['maba_min_avg']:.4f}  var={res['maba_min_var']:.4f}")
+#         logging.info(f"  SBA          : {res['sba']:.4f}")
+#         logging.info(f"{'─'*70}")
+
+#     # ── Save JSON metrics ─────────────────────────────────────────────────
+#     # 1. Per-epoch metrics
+#     save_json(all_epoch_recs, str(save_path / "metrics" / "epoch_metrics.json"))
+
+#     # 2. Final summary (val + test, all MABA variants and SBA)
+#     def _make_split_summary(res: dict) -> dict:
+#         return {
+#             "overall_acc":     res["overall_acc"],
+#             "worst_group_acc": res["worst_group_acc"],
+#             # Bias-1
+#             "Wearing_Lipstick": {
+#                 "unbiased_acc":      res["unbiased_acc_1"],
+#                 "bias_aligned_acc":  res["acc_skew1"],
+#                 "bias_conflicting_acc": res["acc_align1"],
+#             },
+#             # Bias-2
+#             "Heavy_Makeup": {
+#                 "unbiased_acc":      res["unbiased_acc_2"],
+#                 "bias_aligned_acc":  res["acc_skew2"],
+#                 "bias_conflicting_acc": res["acc_align2"],
+#             },
+#             # Per-group cells
+#             "group_accs": {
+#                 k: {"acc": v["acc"], "n": v["n"]}
+#                 for k, v in res["group_accs"].items()
+#             },
+#             # MABA
+#             "maba": {
+#                 "base": {
+#                     "avg": res["maba_avg"],
+#                     "var": res["maba_var"],
+#                     "n_groups": res["maba_n_groups"],
+#                 },
+#                 "weighted": {
+#                     "avg": res["maba_weighted_avg"],
+#                     "var": res["maba_weighted_var"],
+#                 },
+#                 "min": {          # min-group / threshold (min_support=5)
+#                     "avg": res["maba_min_avg"],
+#                     "var": res["maba_min_var"],
+#                 },
+#             },
+#             # SBA
+#             "sba": res["sba"],
+#         }
+
+#     summary = {
+#         "model":      "ResNet18_SVD_CosineClassifier",
+#         "task":       "Male_Classification_CelebA_WILDS",
+#         "best_epoch_val": best_epochs["val"],
+#         "args": vars(opt),
+#         "val":  _make_split_summary(final_results["val"]),
+#         "test": _make_split_summary(final_results["test"]),
+#     }
+#     save_json(summary, str(save_path / "metrics" / "final_summary.json"))
+
+#     # ── Save last checkpoint ──────────────────────────────────────────────
+#     save_model(model, optimizer, opt, opt.epochs,
+#                str(save_path / "checkpoints" / "last.pth"))
+
+#     total_time = str(datetime.timedelta(seconds=int(time.time() - start_time)))
+#     logging.info(f"Total training time: {total_time}")
+#     logging.info(f"All results saved to: {save_path}")
+
+
+# if __name__ == "__main__":
+#     main()
+
+
+
+
+"""
+=============================================================================
+ train_svd_cosine_celeba.py
+ SVD Neuron Suppression + Cosine Similarity Classifier
+ for CelebA — Male Classification with Two Bias Attributes
+
+ Target  : Male  (0 = Female, 1 = Male)
+ Bias 1  : Wearing_Lipstick
+ Bias 2  : Heavy_Makeup
+
+ Exact GMBM evaluation protocol (celeba/train_celeba_org.py):
+   • Same ResNet18Cosine backbone (identical extractor to GMBM's ResNet18,
+     only the final nn.Linear(512,2) head replaced by CosineClassifier)
+   • Same data splits / loaders from celeba_org.py (70/30 train/test)
+   • Same MultiDimAverageMeter(dims=(2,2)) → get_mean() for per-cell accs
+   • Same best-model tracking: test1, test2
+   • Same GMBM acc terminology:
+       acc_skew  = acc on diagonal cells (label == bias) → BIAS-ALIGNED
+       acc_align = acc on off-diagonal   (label != bias) → BIAS-CONFLICTING
+   • MABA (base / weighted / threshold), SBA fully reported at the end
+
+ CelebA is downloaded automatically via the WILDS library.
+ WILDS saves the dataset under --data_dir (default: ./data/celeba_wilds).
+ After download the script resolves the correct img_align_celeba/ and
+ list_attr_celeba.txt paths so celeba_org.py works unchanged.
+
+ Usage:
+   python train_svd_cosine_celeba.py \
+       --data_dir ./data/celeba_wilds \
+       --epochs 20 --bs 128 --lr 1e-3 \
+       --tau 0.12 --decay_factor 0.96 --tau_cos 0.1 \
+       --seed 1 --exp_name run1
+
+ Output: Results-svd-cosine-celeba/<exp_name>/
+=============================================================================
+"""
+
+"""
+=============================================================================
+ train_svd_cosine_celeba.py
+ SVD Neuron Suppression + Cosine Similarity Classifier
+ for CelebA — Male Classification with Two Bias Attributes
+
+ Target  : Male  (0 = Female, 1 = Male)
+ Bias 1  : Wearing_Lipstick
+ Bias 2  : Heavy_Makeup
+
+ Exact GMBM evaluation protocol (celeba/train_celeba_org.py):
+   • Same ResNet18Cosine backbone (identical extractor to GMBM's ResNet18,
+     only the final nn.Linear(512,2) head replaced by CosineClassifier)
+   • Same data splits / loaders from celeba_org.py (70/30 train/test)
+   • Same MultiDimAverageMeter(dims=(2,2)) → get_mean() for per-cell accs
+   • Same best-model tracking: test1, test2
+   • Same GMBM acc terminology:
+       acc_skew  = acc on diagonal cells (label == bias) → BIAS-ALIGNED
+       acc_align = acc on off-diagonal   (label != bias) → BIAS-CONFLICTING
+   • MABA (base / weighted / threshold), SBA fully reported at the end
+
+ CelebA is downloaded automatically via the WILDS library.
+ WILDS saves the dataset under --data_dir (default: ./data/celeba_wilds).
+ After download the script resolves the correct img_align_celeba/ and
+ list_attr_celeba.txt paths so celeba_org.py works unchanged.
+
+ Usage:
+   python train_svd_cosine_celeba.py \
+       --data_dir ./data/celeba_wilds \
+       --epochs 20 --bs 128 --lr 1e-3 \
+       --tau 0.12 --decay_factor 0.93 --tau_cos 0.1 \
+       --seed 1 --exp_name run2
+
+ Output: Results-svd-cosine-celeba/<exp_name>/
+=============================================================================
+"""
+
+import argparse
+import datetime
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import optim
+from torchvision.models import resnet18
+
+# ── repo-root on sys.path so `data.*`, `utils.*`, `datasets.*` all resolve ──
+_REPO_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(_REPO_ROOT))
+
+from data.celeba_org import get_dataloaders
+from utils.logging import set_logging
+from utils.utils import (
+    AverageMeter,
+    MultiDimAverageMeter,
+    accuracy,
+    compute_maba,
+    compute_maba_weighted,
+    compute_maba_threshold,
+    compute_sba,
+    load_model,
+    pretty_dict,
+    save_model,
+    set_seed,
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 0.  CelebA auto-download via WILDS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def download_celeba_wilds(wilds_root: str):
+    """
+    Download CelebA through WILDS if not already present.
+    Returns (img_dir, attr_csv_path) pointing to the raw image folder and
+    the attribute file that celeba_org.get_dataloaders() expects.
+    """
+    try:
+        from wilds import get_dataset
+    except ImportError:
+        raise ImportError(
+            "WILDS is not installed. Install it with:  pip install wilds"
+        )
+
+    wilds_root = Path(wilds_root)
+    wilds_root.mkdir(parents=True, exist_ok=True)
+
+    logging.info(f"[WILDS] Downloading / verifying CelebA under {wilds_root} …")
+    dataset = get_dataset(dataset="celebA", root_dir=str(wilds_root), download=True)
+
+    # WILDS stores CelebA at  <root>/celebA_v1.0/
+    celeba_root = wilds_root / "celebA_v1.0"
+
+    img_dir  = celeba_root / "img_align_celeba"
+
+    if not img_dir.is_dir():
+        raise FileNotFoundError(
+            f"Expected CelebA images at {img_dir} — WILDS download may have failed."
+        )
+
+    # WILDS downloads list_attr_celeba.csv; older manual downloads use .txt.
+    # celeba_org.get_dataloaders() reads with sep=r"\s+", skiprows=1 (space-sep .txt).
+    # If only .csv exists we convert it once to the expected .txt format.
+    attr_txt = celeba_root / "list_attr_celeba.txt"
+    attr_csv_path = celeba_root / "list_attr_celeba.csv"
+
+    if not attr_txt.is_file():
+        if attr_csv_path.is_file():
+            logging.info(
+                "[WILDS] list_attr_celeba.txt not found; "
+                "converting list_attr_celeba.csv -> list_attr_celeba.txt"
+            )
+            import pandas as pd
+            df = pd.read_csv(str(attr_csv_path))
+            n = len(df)
+            cols = list(df.columns)
+            img_col   = cols[0]
+            attr_cols = cols[1:]
+            with open(str(attr_txt), "w") as fh:
+                fh.write(f"{n}\n")
+                fh.write(" ".join([img_col] + attr_cols) + "\n")
+                for _, row in df.iterrows():
+                    vals = [str(row[img_col])] + [str(int(row[c])) for c in attr_cols]
+                    fh.write(" ".join(vals) + "\n")
+            logging.info(f"[WILDS] Written {attr_txt}  ({n} rows)")
+        else:
+            raise FileNotFoundError(
+                f"Neither list_attr_celeba.txt nor list_attr_celeba.csv found "
+                f"under {celeba_root} — WILDS download may have failed."
+            )
+
+    logging.info(f"[WILDS] CelebA ready:  images={img_dir}  attrs={attr_txt}")
+    return str(img_dir), str(attr_txt)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 1.  CLI
+# ══════════════════════════════════════════════════════════════════════════════
+
+def parse_option():
+    p = argparse.ArgumentParser(
+        description="SVD+Cosine Debiasing — CelebA Male Classification"
+    )
+    p.add_argument("--exp_name",   type=str,   default="test")
+    p.add_argument("--gpu",        type=int,   default=0)
+    p.add_argument("--seed",       type=int,   default=1)
+    p.add_argument("--print_freq", type=int,   default=300)
+    p.add_argument("--save_freq",  type=int,   default=200)
+    # Data — WILDS download root (auto-resolves img_dir and csv_path)
+    p.add_argument("--data_dir", type=str,
+                   default="./data/celeba_wilds",
+                   help="Root folder where WILDS will download CelebA")
+    # Override auto-resolved paths if you already have the files
+    p.add_argument("--img_dir",  type=str, default=None,
+                   help="Direct path to img_align_celeba/ (skips WILDS download)")
+    p.add_argument("--csv_path", type=str, default=None,
+                   help="Direct path to list_attr_celeba.txt (skips WILDS download)")
+    p.add_argument("--precrop",  type=int,   default=256)
+    p.add_argument("--crop",     type=int,   default=224)
+    p.add_argument("--split",    type=float, default=0.7,
+                   help="Train fraction for 70/30 split")
+    # Training — same defaults as GMBM
+    p.add_argument("--epochs", type=int,   default=20)
+    p.add_argument("--bs",     type=int,   default=128)
+    p.add_argument("--lr",     type=float, default=1e-3)
+    p.add_argument("--num_workers", type=int, default=4)
+    # SVD
+    p.add_argument("--tau",          type=float, default=0.12)
+    p.add_argument("--decay_factor", type=float, default=0.93)
+    p.add_argument("--decay_epochs", type=int,   nargs="+", default=[7, 14],
+                   help="Epochs at which LR is multiplied by 0.1")
+    # Cosine
+    p.add_argument("--tau_cos",   type=float, default=0.1)
+    p.add_argument("--learn_tau", action="store_true")
+
+    opt = p.parse_args()
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(opt.gpu)
+    return opt
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2.  Model: ResNet18 + CosineClassifier
+# ══════════════════════════════════════════════════════════════════════════════
+
+class CosineClassifier(nn.Module):
+    """logit_y = cos(W_y, z) / τ  — replaces nn.Linear(512, 2)"""
+
+    def __init__(self, in_features: int, num_classes: int,
+                 tau: float = 0.1, learn_tau: bool = False):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(num_classes, in_features))
+        nn.init.xavier_uniform_(self.weight)
+        if learn_tau:
+            self.log_tau   = nn.Parameter(torch.tensor(float(np.log(tau))))
+            self.learn_tau = True
+        else:
+            self.register_buffer("tau_val", torch.tensor(tau))
+            self.learn_tau = False
+
+    @property
+    def tau(self):
+        if self.learn_tau:
+            return torch.clamp(self.log_tau.exp(), min=1e-3, max=10.0)
+        return self.tau_val
+
+    def forward(self, z):
+        W_n = F.normalize(self.weight, p=2, dim=1)
+        z_n = F.normalize(z,           p=2, dim=1)
+        return (z_n @ W_n.T) / self.tau
+
+
+class ResNet18Cosine(nn.Module):
+    """
+    Identical extractor to GMBM's ResNet18 (models/resnet.py).
+    Only the final nn.Linear(512, num_classes) is replaced by CosineClassifier.
+
+    forward() returns (logits, out) — same signature as GMBM's ResNet18.
+    'out' is the RAW 512-d feature vector (un-normalised).
+    SVD suppression reads raw magnitudes from 'out'.
+    CosineClassifier normalises internally.
+    """
+
+    def __init__(self, num_classes: int = 2, pretrained: bool = True,
+                 tau: float = 0.1, learn_tau: bool = False):
+        super().__init__()
+        base      = resnet18(pretrained=pretrained)
+        modules   = list(base.children())[:-1]
+        self.extractor  = nn.Sequential(*modules)
+        self.embed_size = 512
+        self.num_classes = num_classes
+        self.fc = CosineClassifier(self.embed_size, num_classes,
+                                   tau=tau, learn_tau=learn_tau)
+        print(f"ResNet18Cosine — num_classes={num_classes} pretrained={pretrained} "
+              f"tau_cos={tau} learn_tau={learn_tau}")
+
+    def forward(self, x):
+        out = self.extractor(x).squeeze(-1).squeeze(-1)   # (B, 512)
+        out.requires_grad_(True)
+        logits = self.fc(out)
+        return logits, out
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3.  SVD Suppression
+# ══════════════════════════════════════════════════════════════════════════════
+
+@torch.no_grad()
+def svd_suppress(fc_weight: torch.Tensor, Z: torch.Tensor,
+                 tau: float, decay_factor: float) -> int:
+    Z_np = Z.float().cpu().numpy()
+    Z_c  = Z_np - Z_np.mean(axis=0, keepdims=True)
+    _, S, Vt    = np.linalg.svd(Z_c, full_matrices=False)
+    V           = Vt.T
+    n_dirs      = max(1, int(np.ceil(tau * len(S))))
+    top_idx     = np.argsort(S)[::-1][:n_dirs]
+    bias_scores = np.linalg.norm(V[:, top_idx], axis=1)
+    threshold   = np.percentile(bias_scores, 100.0 * (1.0 - tau))
+    high_bias   = np.where(bias_scores >= threshold)[0]
+    fc_weight[:, high_bias] *= decay_factor
+    return int(len(high_bias))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4.  Training loop
+# ══════════════════════════════════════════════════════════════════════════════
+
+def train(train_loader, model, criterion, optimizer, opt):
+    model.train()
+    avg_loss     = AverageMeter()
+    n_suppressed = AverageMeter()
+
+    for images, labels, biases, biases2 in train_loader:
+        optimizer.zero_grad()
+        images = images.cuda()
+        labels = labels.cuda()
+        bsz    = labels.shape[0]
+
+        logits, features = model(images)
+        loss = criterion(logits, labels)
+        loss.backward()
+        optimizer.step()
+
+        # SVD suppression (post gradient step)
+        n_sup = svd_suppress(
+            model.fc.weight.data, features.detach(),
+            tau=opt.tau, decay_factor=opt.decay_factor
+        )
+        avg_loss.update(loss.item(), bsz)
+        n_suppressed.update(n_sup, 1)
+
+    return avg_loss.avg, n_suppressed.avg
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5.  Validation — exact GMBM protocol for CelebA
+# ══════════════════════════════════════════════════════════════════════════════
+
+def validate(val_loader, model):
+    """
+    Identical to GMBM's validate() in celeba/train_celeba_org.py.
+    Returns (top1_acc, acc_matrix_bias1, acc_matrix_bias2)
+    """
+    model.eval()
+    top1   = AverageMeter()
+    meter1 = MultiDimAverageMeter(dims=(2, 2))
+    meter2 = MultiDimAverageMeter(dims=(2, 2))
+ 
+    with torch.no_grad():
+        for images, labels, biases, biases2 in val_loader:
+            images  = images.cuda()
+            labels  = labels.cuda()
+            biases  = biases.cuda()
+            bsz     = labels.shape[0]
+ 
+            output, _ = model(images)
+            preds     = output.argmax(dim=1)
+ 
+            (acc1,) = accuracy(output, labels, topk=(1,))
+            top1.update(acc1[0], bsz)
+ 
+            corrects = (preds == labels).long()
+            meter1.add(corrects.cpu(),
+                       torch.stack([labels.cpu(), biases.cpu()], dim=1))
+            # FIX: was `biases2` (missing .cpu()), now `biases2.cpu()`
+            meter2.add(corrects.cpu(),
+                       torch.stack([labels.cpu(), biases2.cpu()], dim=1))
+ 
+    return top1.avg, meter1.get_mean(), meter2.get_mean()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6.  Full evaluation
+# ══════════════════════════════════════════════════════════════════════════════
+
+@torch.no_grad()
+def full_evaluate(model, train_loader, eval_loader, device, split_name="test"):
+    model.eval()
+
+    # Collect train attributes
+    tr_labels, tr_b1, tr_b2 = [], [], []
+    for _, lbl, b1, b2 in train_loader:
+        tr_labels.extend(lbl.numpy())
+        tr_b1.extend(b1.numpy())
+        tr_b2.extend(b2.numpy())
+    tr_labels = np.array(tr_labels, dtype=np.int64)
+    tr_b1     = np.array(tr_b1,     dtype=np.int64)
+    tr_b2     = np.array(tr_b2,     dtype=np.int64)
+
+    # Collect eval predictions
+    ev_preds, ev_labels, ev_b1, ev_b2 = [], [], [], []
+    for images, labels, b1, b2 in eval_loader:
+        images  = images.to(device)
+        logits, _ = model(images)
+        preds = logits.argmax(dim=1).cpu().numpy()
+        ev_preds.extend(preds)
+        ev_labels.extend(labels.numpy())
+        ev_b1.extend(b1.numpy())
+        ev_b2.extend(b2.numpy())
+
+    preds  = np.array(ev_preds,  dtype=np.int64)
+    labels = np.array(ev_labels, dtype=np.int64)
+    b1     = np.array(ev_b1,     dtype=np.int64)
+    b2     = np.array(ev_b2,     dtype=np.int64)
+
+    overall = float((preds == labels).mean() * 100)
+
+    # Per-cell breakdown (2×2 grid per bias attribute)
+    meter1 = MultiDimAverageMeter(dims=(2, 2))
+    meter2 = MultiDimAverageMeter(dims=(2, 2))
+    correct_arr = torch.tensor((preds == labels).astype(np.int64))
+    labels_t = torch.tensor(labels);  b1_t = torch.tensor(b1);  b2_t = torch.tensor(b2)
+    meter1.add(correct_arr, torch.stack([labels_t, b1_t], dim=1))
+    meter2.add(correct_arr, torch.stack([labels_t, b2_t], dim=1))
+    acc_mat1 = meter1.get_mean()
+    acc_mat2 = meter2.get_mean()
+
+    # GMBM-style skew/align naming
+    eye_tsr = torch.eye(2)
+    acc_skew1  = acc_mat1[eye_tsr > 0.0].mean().item() * 100   # bias-aligned
+    acc_align1 = acc_mat1[eye_tsr == 0.0].mean().item() * 100  # bias-conflicting
+    acc_skew2  = acc_mat2[eye_tsr > 0.0].mean().item() * 100
+    acc_align2 = acc_mat2[eye_tsr == 0.0].mean().item() * 100
+    unbiased1  = acc_mat1.mean().item() * 100
+    unbiased2  = acc_mat2.mean().item() * 100
+
+    # MABA
+    maba_avg, maba_var, n_grp = compute_maba(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2)
+    maba_w_avg, _ = compute_maba_weighted(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2)
+    maba_t_avg, maba_t_var = compute_maba_threshold(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2, min_support=5)
+    # SBA
+    sba, _ = compute_sba(preds, labels, b1, b2)
+
+    return {
+        "split":           split_name,
+        "overall_acc":     overall,
+        "unbiased1":       unbiased1,
+        "unbiased2":       unbiased2,
+        # GMBM naming: skew = bias-aligned, align = bias-conflicting
+        "acc_skew1":       acc_skew1,
+        "acc_align1":      acc_align1,
+        "acc_skew2":       acc_skew2,
+        "acc_align2":      acc_align2,
+        "maba_avg":        maba_avg,
+        "maba_var":        maba_var,
+        "maba_n_groups":   n_grp,
+        "maba_weighted":   maba_w_avg,
+        "maba_thresh_avg": maba_t_avg,
+        "maba_thresh_var": maba_t_var,
+        "sba":             sba,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 7.  main()
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    opt = parse_option()
+
+    exp_name = (
+        f"svd-cosine-celeba_org-{opt.exp_name}"
+        f"-lr{opt.lr}-bs{opt.bs}-seed{opt.seed}"
+        f"-tau{opt.tau}-decay{opt.decay_factor}-taucos{opt.tau_cos}"
+    )
+    opt.exp_name = exp_name
+
+    output_dir = f"Results-svd-cosine-celeba/{exp_name}"
+    save_path  = Path(output_dir)
+    save_path.mkdir(parents=True, exist_ok=True)
+    (save_path / "checkpoints").mkdir(parents=True, exist_ok=True)
+
+    set_logging(exp_name, "INFO", str(save_path))
+    set_seed(opt.seed)
+    logging.info(f"save_path: {save_path}")
+    logging.info(
+        f"Method: SVD+Cosine | "
+        f"tau={opt.tau} decay={opt.decay_factor} tau_cos={opt.tau_cos}"
+    )
+
+    np.set_printoptions(precision=3)
+    torch.set_printoptions(precision=3)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # ── Resolve CelebA paths (WILDS download or manual override) ─────────
+    if opt.img_dir is not None and opt.csv_path is not None:
+        # User supplied explicit paths — skip WILDS download
+        img_dir  = opt.img_dir
+        csv_path = opt.csv_path
+        logging.info(f"Using user-supplied CelebA paths: img_dir={img_dir}")
+    else:
+        # Auto-download via WILDS
+        img_dir, csv_path = download_celeba_wilds(opt.data_dir)
+
+    # ── Data — identical to GMBM celeba_org ──────────────────────────────
+    train_loader, val_loaders_test = get_dataloaders(
+        img_dir, csv_path,
+        precrop=opt.precrop, crop=opt.crop,
+        bs=opt.bs, nw=opt.num_workers,
+        split=opt.split,
+    )
+    val_loaders = {"test": val_loaders_test}
+
+    # ── Model ─────────────────────────────────────────────────────────────
+    model = ResNet18Cosine(
+        num_classes=2, pretrained=True,
+        tau=opt.tau_cos, learn_tau=opt.learn_tau
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(model.parameters(), lr=opt.lr)
+
+    scheduler = optim.lr_scheduler.MultiStepLR(
+        optimizer, milestones=opt.decay_epochs, gamma=0.1
+    )
+    logging.info(f"LR decay at epochs: {opt.decay_epochs}")
+
+    # ── Training (same best tracking as GMBM) ────────────────────────────
+    best_accs   = {"test1": 0.0, "test2": 0.0}
+    best_epochs = {k: 0 for k in best_accs}
+    best_stats  = {}
+    start_time  = time.time()
+
+    for epoch in range(1, opt.epochs + 1):
+        logging.info(
+            f"[{epoch}/{opt.epochs}] LR: {scheduler.get_last_lr()[0]:.6f}"
+        )
+
+        avg_loss, n_sup_avg = train(train_loader, model, criterion, optimizer, opt)
+        logging.info(
+            f"[{epoch}/{opt.epochs}] Loss: {avg_loss:.4f}  "
+            f"AvgSuppressedDims: {n_sup_avg:.1f}  "
+            f"tau_cos: {model.fc.tau.item():.4f}"
+        )
+        scheduler.step()
+
+        stats = pretty_dict(epoch=epoch)
+        eye_tsr = torch.eye(2)
+
+        for key, val_loader in val_loaders.items():
+            top1_acc, acc_ub1, acc_ub2 = validate(val_loader, model)
+
+            stats[f"{key}/top1_acc"]       = top1_acc.item()
+            stats[f"{key}1/acc_unbiased"]  = torch.mean(acc_ub1).item() * 100
+            stats[f"{key}2/acc_unbiased"]  = torch.mean(acc_ub2).item() * 100
+            # Bias-aligned (skew) and bias-conflicting (align) — GMBM naming
+            stats[f"{key}1/acc_skew"]  = acc_ub1[eye_tsr > 0.0].mean().item() * 100
+            stats[f"{key}1/acc_align"] = acc_ub1[eye_tsr == 0.0].mean().item() * 100
+            stats[f"{key}2/acc_skew"]  = acc_ub2[eye_tsr > 0.0].mean().item() * 100
+            stats[f"{key}2/acc_align"] = acc_ub2[eye_tsr == 0.0].mean().item() * 100
+
+        logging.info(f"[{epoch}/{opt.epochs}] {stats}")
+
+        for tag in best_accs:
+            if stats[f"{tag}/acc_unbiased"] > best_accs[tag]:
+                best_accs[tag]   = stats[f"{tag}/acc_unbiased"]
+                best_epochs[tag] = epoch
+                best_stats[tag]  = pretty_dict(
+                    **{f"best_{tag}_{k}": v for k, v in stats.items()}
+                )
+                save_model(model, optimizer, opt, epoch,
+                           str(save_path / "checkpoints" / f"best_{tag}.pth"))
+            logging.info(
+                f"[{epoch}/{opt.epochs}] best {tag}: "
+                f"{best_accs[tag]:.3f}% @ epoch {best_epochs[tag]}  "
+                f"stats: {best_stats.get(tag, {})}"
+            )
+
+        total_time = time.time() - start_time
+        logging.info(
+            f"Elapsed: {str(datetime.timedelta(seconds=int(total_time)))}"
+        )
+
+    # ── Final comprehensive evaluation ───────────────────────────────────
+    logging.info(f"\n{'═'*70}")
+    logging.info("FINAL EVALUATION — loading best_test1 model")
+
+    best_ckpt = str(save_path / "checkpoints" / "best_test1.pth")
+    if Path(best_ckpt).exists():
+        model.load_state_dict(load_model(best_ckpt))
+
+    for split_name, loader in val_loaders.items():
+        res = full_evaluate(model, train_loader, loader, device, split_name)
+        logging.info(f"\n{'─'*70}")
+        logging.info(f"[FINAL] {split_name.upper()}")
+        logging.info(f"  Overall Acc          : {res['overall_acc']:.4f}%")
+        logging.info(f"  Unbiased Acc (bias1) : {res['unbiased1']:.4f}%")
+        logging.info(f"  Unbiased Acc (bias2) : {res['unbiased2']:.4f}%")
+        logging.info(
+            f"  acc_skew1  (bias-aligned b1)     : {res['acc_skew1']:.4f}%"
+        )
+        logging.info(
+            f"  acc_align1 (bias-conflicting b1) : {res['acc_align1']:.4f}%"
+        )
+        logging.info(
+            f"  acc_skew2  (bias-aligned b2)     : {res['acc_skew2']:.4f}%"
+        )
+        logging.info(
+            f"  acc_align2 (bias-conflicting b2) : {res['acc_align2']:.4f}%"
+        )
+        logging.info(f"  MABA (base)          : avg={res['maba_avg']:.4f}  "
+                     f"var={res['maba_var']:.4f}  n={res['maba_n_groups']}")
+        logging.info(f"  MABA (weighted avg)  : {res['maba_weighted']:.4f}")
+        logging.info(f"  MABA (threshold=5)   : avg={res['maba_thresh_avg']:.4f}  "
+                     f"var={res['maba_thresh_var']:.4f}")
+        logging.info(f"  SBA                  : {res['sba']:.4f}")
+        logging.info(f"{'─'*70}")
+
+    total_time = str(datetime.timedelta(seconds=int(time.time() - start_time)))
+    logging.info(f"Total training time: {total_time}")
+
+    save_model(model, optimizer, opt, opt.epochs,
+               str(save_path / "checkpoints" / "last.pth"))
+
+
+if __name__ == "__main__":
+    main()
+
+
+================================================
+FILE: train_svd_cosine_coco.py
+================================================
+"""
+=============================================================================
+ train_svd_cosine_coco.py
+ SVD Neuron Suppression + Cosine Similarity Classifier
+ for MS-COCO Gender Classification
+
+ Target  : Gender  (0 = Female, 1 = Male) — derived from captions
+ Bias 1  : Sports objects   (sports ball, skateboard, surfboard, ...)
+ Bias 2  : Kitchen objects  (oven, refrigerator, fork, knife, ...)
+
+ Dataset path (fixed): /home/lossfunc/coco
+   Expected layout:
+     /home/lossfunc/coco/train2017/
+     /home/lossfunc/coco/val2017/
+     /home/lossfunc/coco/annotations/captions_train2017.json
+     /home/lossfunc/coco/annotations/instances_train2017.json
+     /home/lossfunc/coco/annotations/captions_val2017.json
+     /home/lossfunc/coco/annotations/instances_val2017.json
+
+ Usage:
+   python train_svd_cosine_coco.py \
+       --root_dir /home/lossfunc/coco \
+       --epochs 50 --bs 128 --lr 1e-4 \
+       --tau 0.12 --decay_factor 0.96 --tau_cos 0.1 \
+       --decay_epochs 20 35 \
+       --seed 42 --exp_name run1
+
+ Output: Results-svd-cosine-coco/<exp_name>/
+=============================================================================
+"""
+
+import argparse
+import datetime
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import optim
+from torchvision.models import resnet18
+
+# ── repo-root on sys.path so `data.*`, `utils.*`, `datasets.*` all resolve ──
+_REPO_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(_REPO_ROOT))
+
+from data.coco_dataloader2 import create_dataloader
+from utils.logging import set_logging
+from utils.utils import (
+    AverageMeter,
+    compute_maba,
+    compute_maba_weighted,
+    compute_maba_threshold,
+    compute_sba,
+    load_model,
+    pretty_dict,
+    save_model,
+    set_seed,
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 1.  CLI
+# ══════════════════════════════════════════════════════════════════════════════
+
+def parse_option():
+    p = argparse.ArgumentParser(
+        description="SVD+Cosine Debiasing — MS-COCO Gender Classification"
+    )
+    p.add_argument("--exp_name",   type=str,   default="test")
+    p.add_argument("--gpu",        type=int,   default=0)
+    p.add_argument("--seed",       type=int,   default=42)
+    p.add_argument("--print_freq", type=int,   default=300)
+    p.add_argument("--save_freq",  type=int,   default=200)
+    # Data — fixed COCO path
+    p.add_argument("--root_dir", type=str,
+                   default="/home/lossfunc/coco",
+                   help="COCO root: must contain train2017/, val2017/, annotations/")
+    p.add_argument("--num_workers", type=int, default=4)
+    # Training
+    p.add_argument("--epochs",  type=int,   default=50)
+    p.add_argument("--bs",      type=int,   default=128)
+    p.add_argument("--lr",      type=float, default=1e-4)
+    p.add_argument("--decay_epochs", type=int, nargs="+", default=[20, 35])
+    # SVD
+    p.add_argument("--tau",          type=float, default=0.12)
+    p.add_argument("--decay_factor", type=float, default=0.96)
+    # Cosine
+    p.add_argument("--tau_cos",   type=float, default=0.1)
+    p.add_argument("--learn_tau", action="store_true")
+
+    opt = p.parse_args()
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(opt.gpu)
+    return opt
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2.  Model: ResNet18 + CosineClassifier
+# ══════════════════════════════════════════════════════════════════════════════
+
+class CosineClassifier(nn.Module):
+    def __init__(self, in_features, num_classes, tau=0.1, learn_tau=False):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(num_classes, in_features))
+        nn.init.xavier_uniform_(self.weight)
+        if learn_tau:
+            self.log_tau   = nn.Parameter(torch.tensor(float(np.log(tau))))
+            self.learn_tau = True
+        else:
+            self.register_buffer("tau_val", torch.tensor(tau))
+            self.learn_tau = False
+
+    @property
+    def tau(self):
+        if self.learn_tau:
+            return torch.clamp(self.log_tau.exp(), min=1e-3, max=10.0)
+        return self.tau_val
+
+    def forward(self, z):
+        W_n = F.normalize(self.weight, p=2, dim=1)
+        z_n = F.normalize(z,           p=2, dim=1)
+        return (z_n @ W_n.T) / self.tau
+
+
+class ResNet18Cosine(nn.Module):
+    """
+    Identical extractor to GMBM's ResNet18 (models/resnet.py).
+    Only nn.Linear(512, 2) → CosineClassifier(512, 2).
+    forward() returns (logits, out) — same signature as GMBM.
+    """
+
+    def __init__(self, num_classes=2, pretrained=True,
+                 tau=0.1, learn_tau=False):
+        super().__init__()
+        base     = resnet18(pretrained=pretrained)
+        modules  = list(base.children())[:-1]
+        self.extractor   = nn.Sequential(*modules)
+        self.embed_size  = 512
+        self.num_classes = num_classes
+        self.fc = CosineClassifier(512, num_classes, tau=tau, learn_tau=learn_tau)
+        print(f"ResNet18Cosine(COCO) — classes={num_classes} pretrained={pretrained} "
+              f"tau_cos={tau}")
+
+    def forward(self, x):
+        out = self.extractor(x).squeeze(-1).squeeze(-1)
+        out.requires_grad_(True)
+        logits = self.fc(out)
+        return logits, out
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3.  SVD Suppression
+# ══════════════════════════════════════════════════════════════════════════════
+
+@torch.no_grad()
+def svd_suppress(fc_weight, Z, tau, decay_factor):
+    Z_np = Z.float().cpu().numpy()
+    Z_c  = Z_np - Z_np.mean(axis=0, keepdims=True)
+    _, S, Vt    = np.linalg.svd(Z_c, full_matrices=False)
+    V           = Vt.T
+    n_dirs      = max(1, int(np.ceil(tau * len(S))))
+    top_idx     = np.argsort(S)[::-1][:n_dirs]
+    bias_scores = np.linalg.norm(V[:, top_idx], axis=1)
+    threshold   = np.percentile(bias_scores, 100.0 * (1.0 - tau))
+    high_bias   = np.where(bias_scores >= threshold)[0]
+    fc_weight[:, high_bias] *= decay_factor
+    return int(len(high_bias))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4.  Training loop
+# ══════════════════════════════════════════════════════════════════════════════
+
+def train(train_loader, model, criterion, optimizer, opt):
+    model.train()
+    avg_loss     = AverageMeter()
+    n_suppressed = AverageMeter()
+
+    for images, labels, biases in train_loader:
+        optimizer.zero_grad()
+        images = images.cuda()
+        labels = labels.cuda()
+        bsz    = labels.shape[0]
+
+        logits, features = model(images)
+        loss = criterion(logits, labels)
+        loss.backward()
+        optimizer.step()
+
+        n_sup = svd_suppress(
+            model.fc.weight.data, features.detach(),
+            tau=opt.tau, decay_factor=opt.decay_factor
+        )
+        avg_loss.update(loss.item(), bsz)
+        n_suppressed.update(n_sup, 1)
+
+    return avg_loss.avg, n_suppressed.avg
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5.  Evaluation — exact GMBM protocol (evaluate_coco.py)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@torch.no_grad()
+def evaluate_groupwise(model, test_loader, device, split_name="test"):
+    """
+    Exact parity with GMBM's evaluate_groupwise() in coco/evaluate_coco.py.
+    """
+    model.eval()
+    correct = 0
+    total   = 0
+    group_metrics_1 = {(0,0): [0,0], (0,1): [0,0], (1,0): [0,0], (1,1): [0,0]}
+    group_metrics_2 = {(0,0): [0,0], (0,1): [0,0], (1,0): [0,0], (1,1): [0,0]}
+
+    for images, labels, biases in test_loader:
+        images = images.to(device)
+        labels = labels.to(device)
+        outputs, _ = model(images)
+        _, predicted = torch.max(outputs, 1)
+
+        correct += (predicted == labels).sum().item()
+        total   += labels.size(0)
+
+        for i in range(labels.size(0)):
+            g1 = (labels[i].item(), biases[i][0].item())
+            g2 = (labels[i].item(), biases[i][1].item())
+            group_metrics_1[g1][0] += (predicted[i] == labels[i]).item()
+            group_metrics_1[g1][1] += 1
+            group_metrics_2[g2][0] += (predicted[i] == labels[i]).item()
+            group_metrics_2[g2][1] += 1
+
+    overall = 100 * correct / total if total > 0 else 0.0
+
+    def grp_acc(gm, key):
+        n = gm[key][1]
+        return 100 * gm[key][0] / n if n > 0 else 0.0
+
+    unbiased_acc_1 = sum(grp_acc(group_metrics_1, k) for k in group_metrics_1) / 4
+    unbiased_acc_2 = sum(grp_acc(group_metrics_2, k) for k in group_metrics_2) / 4
+
+    conflict_acc_1 = (grp_acc(group_metrics_1, (1,0)) +
+                      grp_acc(group_metrics_1, (0,1))) / 2
+    conflict_acc_2 = (grp_acc(group_metrics_2, (1,1)) +
+                      grp_acc(group_metrics_2, (0,0))) / 2
+
+    cells1 = {str(k): grp_acc(group_metrics_1, k) for k in group_metrics_1}
+    cells2 = {str(k): grp_acc(group_metrics_2, k) for k in group_metrics_2}
+
+    return {
+        "split":           split_name,
+        "overall_acc":     overall,
+        "unbiased_acc_1":  unbiased_acc_1,
+        "unbiased_acc_2":  unbiased_acc_2,
+        "conflict_acc_1":  conflict_acc_1,
+        "conflict_acc_2":  conflict_acc_2,
+        "group_cells_1":   cells1,
+        "group_cells_2":   cells2,
+    }
+
+
+@torch.no_grad()
+def full_evaluate(model, train_loader, eval_loader, device, split_name="test"):
+    """
+    MABA (base / weighted / threshold) + SBA — exact parity with
+    coco/evaluate_coco_maba2.py and coco/sba_metric_coco.py.
+    """
+    model.eval()
+
+    tr_labels, tr_b1, tr_b2 = [], [], []
+    for _, lbl, biases in train_loader:
+        tr_labels.extend(lbl.numpy())
+        tr_b1.extend(biases[:, 0].numpy())
+        tr_b2.extend(biases[:, 1].numpy())
+    tr_labels = np.array(tr_labels, dtype=np.int64)
+    tr_b1     = np.array(tr_b1,     dtype=np.int64)
+    tr_b2     = np.array(tr_b2,     dtype=np.int64)
+
+    ev_preds, ev_labels, ev_b1, ev_b2 = [], [], [], []
+    for images, labels, biases in eval_loader:
+        images = images.to(device)
+        outputs, _ = model(images)
+        _, predicted = torch.max(outputs, 1)
+        ev_preds.extend(predicted.cpu().numpy())
+        ev_labels.extend(labels.numpy())
+        ev_b1.extend(biases[:, 0].numpy())
+        ev_b2.extend(biases[:, 1].numpy())
+
+    preds  = np.array(ev_preds,  dtype=np.int64)
+    labels = np.array(ev_labels, dtype=np.int64)
+    b1     = np.array(ev_b1,     dtype=np.int64)
+    b2     = np.array(ev_b2,     dtype=np.int64)
+
+    maba_avg, maba_var, n_grp = compute_maba(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2)
+    maba_w_avg, _ = compute_maba_weighted(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2)
+    maba_t_avg, maba_t_var = compute_maba_threshold(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2, min_support=5)
+    sba, _ = compute_sba(preds, labels, b1, b2)
+
+    return {
+        "maba_avg":        maba_avg,
+        "maba_var":        maba_var,
+        "maba_n_groups":   n_grp,
+        "maba_weighted":   maba_w_avg,
+        "maba_thresh_avg": maba_t_avg,
+        "maba_thresh_var": maba_t_var,
+        "sba":             sba,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6.  main()
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    opt = parse_option()
+
+    exp_name = (
+        f"svd-cosine-coco-{opt.exp_name}"
+        f"-lr{opt.lr}-bs{opt.bs}-seed{opt.seed}"
+        f"-tau{opt.tau}-decay{opt.decay_factor}-taucos{opt.tau_cos}"
+    )
+    opt.exp_name = exp_name
+
+    output_dir = f"Results-svd-cosine-coco/{exp_name}"
+    save_path  = Path(output_dir)
+    save_path.mkdir(parents=True, exist_ok=True)
+    (save_path / "checkpoints").mkdir(parents=True, exist_ok=True)
+
+    set_logging(exp_name, "INFO", str(save_path))
+    set_seed(opt.seed)
+    logging.info(f"save_path: {save_path}")
+    logging.info(
+        f"Method: SVD+Cosine | "
+        f"tau={opt.tau} decay={opt.decay_factor} tau_cos={opt.tau_cos} "
+        f"lr_decay_epochs={opt.decay_epochs}"
+    )
+    logging.info(f"COCO root: {opt.root_dir}")
+
+    np.set_printoptions(precision=3)
+    torch.set_printoptions(precision=3)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    root = opt.root_dir
+
+    # ── Data — same as GMBM coco_train_bgs.py ────────────────────────────
+    logging.info("Building train dataloader …")
+    train_loader = create_dataloader(
+        image_dir=os.path.join(root, "train2017"),
+        captions_path=os.path.join(root, "annotations/captions_train2017.json"),
+        instances_path=os.path.join(root, "annotations/instances_train2017.json"),
+        shuffle=True, batch_size=opt.bs, num_workers=opt.num_workers,
+    )
+    logging.info("Building test dataloader …")
+    test_loader = create_dataloader(
+        image_dir=os.path.join(root, "val2017"),
+        captions_path=os.path.join(root, "annotations/captions_val2017.json"),
+        instances_path=os.path.join(root, "annotations/instances_val2017.json"),
+        shuffle=False, batch_size=opt.bs, num_workers=opt.num_workers,
+    )
+
+    # ── Model ─────────────────────────────────────────────────────────────
+    model = ResNet18Cosine(
+        num_classes=2, pretrained=True,
+        tau=opt.tau_cos, learn_tau=opt.learn_tau
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(model.parameters(), lr=opt.lr)
+    scheduler = optim.lr_scheduler.MultiStepLR(
+        optimizer, milestones=opt.decay_epochs, gamma=0.1
+    )
+    logging.info(f"LR decay at epochs: {opt.decay_epochs}")
+
+    # ── Training ──────────────────────────────────────────────────────────
+    best_acc   = 0.0
+    best_epoch = 0
+    start_time = time.time()
+
+    for epoch in range(1, opt.epochs + 1):
+        logging.info(
+            f"[{epoch}/{opt.epochs}] LR: {scheduler.get_last_lr()[0]:.6f}"
+        )
+
+        avg_loss, n_sup_avg = train(train_loader, model, criterion, optimizer, opt)
+        logging.info(
+            f"[{epoch}/{opt.epochs}] Loss: {avg_loss:.4f}  "
+            f"AvgSuppressedDims: {n_sup_avg:.1f}  "
+            f"tau_cos: {model.fc.tau.item():.4f}"
+        )
+        scheduler.step()
+
+        gw = evaluate_groupwise(model, test_loader, device, "test")
+        logging.info(
+            f"[{epoch}/{opt.epochs}] "
+            f"Overall: {gw['overall_acc']:.2f}%  "
+            f"Unbiased1: {gw['unbiased_acc_1']:.2f}%  "
+            f"Unbiased2: {gw['unbiased_acc_2']:.2f}%  "
+            f"Conflict1: {gw['conflict_acc_1']:.2f}%  "
+            f"Conflict2: {gw['conflict_acc_2']:.2f}%"
+        )
+
+        if gw["overall_acc"] > best_acc:
+            best_acc   = gw["overall_acc"]
+            best_epoch = epoch
+            save_model(model, optimizer, opt, epoch,
+                       str(save_path / "checkpoints" / "best_model.pth"))
+            logging.info(
+                f"  ★ New best overall acc: {best_acc:.2f}% at epoch {epoch}"
+            )
+
+        save_model(model, optimizer, opt, epoch,
+                   str(save_path / "checkpoints" / "last.pth"))
+
+        logging.info(
+            f"  Elapsed: {str(datetime.timedelta(seconds=int(time.time()-start_time)))}"
+        )
+
+    # ── Final comprehensive evaluation ───────────────────────────────────
+    logging.info(f"\n{'═'*70}")
+    logging.info(f"FINAL EVALUATION — best model: epoch {best_epoch}")
+
+    best_ckpt = str(save_path / "checkpoints" / "best_model.pth")
+    if Path(best_ckpt).exists():
+        model.load_state_dict(load_model(best_ckpt))
+
+    gw = evaluate_groupwise(model, test_loader, device, "test")
+    maba_res = full_evaluate(model, train_loader, test_loader, device, "test")
+
+    logging.info(f"\n{'─'*70}")
+    logging.info("[FINAL] TEST")
+    logging.info(f"  Overall Acc              : {gw['overall_acc']:.4f}%")
+    logging.info(f"  Unbiased Acc (bias1/sports): {gw['unbiased_acc_1']:.4f}%")
+    logging.info(f"  Unbiased Acc (bias2/kitchen): {gw['unbiased_acc_2']:.4f}%")
+    logging.info(
+        f"  Bias-Conflicting Acc (bias1): {gw['conflict_acc_1']:.4f}%"
+        f"  [GMBM: (1,0)+(0,1)/2]"
+    )
+    logging.info(
+        f"  Bias-Conflicting Acc (bias2): {gw['conflict_acc_2']:.4f}%"
+        f"  [GMBM: (1,1)+(0,0)/2]"
+    )
+    logging.info("  Per-cell breakdown (bias1):")
+    for k, v in gw["group_cells_1"].items():
+        logging.info(f"    {k}: {v:.4f}%")
+    logging.info("  Per-cell breakdown (bias2):")
+    for k, v in gw["group_cells_2"].items():
+        logging.info(f"    {k}: {v:.4f}%")
+    logging.info(
+        f"  MABA (base)          : avg={maba_res['maba_avg']:.4f}  "
+        f"var={maba_res['maba_var']:.4f}  n={maba_res['maba_n_groups']}"
+    )
+    logging.info(f"  MABA (weighted avg)  : {maba_res['maba_weighted']:.4f}")
+    logging.info(
+        f"  MABA (threshold=5)   : avg={maba_res['maba_thresh_avg']:.4f}  "
+        f"var={maba_res['maba_thresh_var']:.4f}"
+    )
+    logging.info(f"  SBA                  : {maba_res['sba']:.4f}")
+    logging.info(f"{'─'*70}")
+
+    total_time = str(datetime.timedelta(seconds=int(time.time() - start_time)))
+    logging.info(f"Total training time: {total_time}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+================================================
+FILE: train_svd_cosine_fbmnist.py
+================================================
+"""
+=============================================================================
+ train_svd_cosine_fbmnist.py
+ SVD Neuron Suppression + Cosine Similarity Classifier
+ for Multi-Bias Colour-MNIST
+
+ Exact GMBM evaluation protocol:
+   • Same SimpleConvNetCosine backbone (identical extractor to GMBM's
+     SimpleConvNet, only the final nn.Linear head replaced with CosineClassifier)
+   • Same data splits / loaders / augmentation / ratio as GMBM
+   • Same validate() signature → get_unbiased_acc() per bias attribute
+   • Same best-model tracking keys: valid1, test1, valid2, test2
+   • Same MABA (base / weighted / threshold), MABA-min, MABA-weighted
+   • Same SBA metric
+   • All metrics reported as GMBM does
+
+ Usage (mirrors GMBM CLI exactly):
+   python train_svd_cosine_fbmnist.py \
+       --corr1 0.99 --corr2 0.99  \
+       --epochs 80 --bs 128 --lr 1e-3 \
+       --tau 0.12 --decay_factor 0.96 --tau_cos 0.1 \
+       --seed 1 --exp_name run1
+
+ Output: Results-svd-cosine/<exp_name>/
+=============================================================================
+"""
+
+import argparse
+import datetime
+import logging
+import os
+import sys
+import time
+from copy import deepcopy
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import optim
+
+# ── repo-root on sys.path so `data.*`, `utils.*`, `datasets.*` all resolve ──
+_REPO_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(_REPO_ROOT))
+
+from data.biased_mnist import get_color_mnist
+from utils.logging import set_logging
+from utils.utils import (
+    AverageMeter,
+    MultiDimAverageMeter,
+    accuracy,
+    compute_maba,
+    compute_maba_weighted,
+    compute_maba_threshold,
+    compute_sba,
+    load_model,
+    pretty_dict,
+    save_model,
+    set_seed,
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 1.  CLI  (mirrors GMBM + adds SVD/Cosine args)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def parse_option():
+    p = argparse.ArgumentParser(
+        description="SVD+Cosine Debiasing — Multi-Bias Colour-MNIST"
+    )
+    # Experiment
+    p.add_argument("--exp_name",   type=str,   default="test")
+    p.add_argument("--gpu",        type=int,   default=0)
+    p.add_argument("--seed",       type=int,   default=1)
+    p.add_argument("--print_freq", type=int,   default=300)
+    p.add_argument("--save_freq",  type=int,   default=200)
+    # Dataset — same defaults as GMBM
+    p.add_argument("--corr1",  type=float, default=0.99)
+    p.add_argument("--corr2",  type=float, default=0.99)
+    p.add_argument("--data_root", type=str, default="../data/biased_mnist")
+    # Training — same defaults as GMBM
+    p.add_argument("--epochs", type=int,   default=80)
+    p.add_argument("--bs",     type=int,   default=128)
+    p.add_argument("--lr",     type=float, default=1e-3)
+    p.add_argument("--ratio",  type=int,   default=10)
+    # SVD suppression hyperparams (Stage 1)
+    p.add_argument("--tau",          type=float, default=0.12,
+                   help="Fraction of top singular directions treated as biased")
+    p.add_argument("--decay_factor", type=float, default=0.96,
+                   help="Multiplicative decay for high-bias weight columns")
+    # Cosine classifier hyperparams (Stage 2)
+    p.add_argument("--tau_cos",   type=float, default=0.1,
+                   help="Temperature τ for cosine softmax")
+    p.add_argument("--learn_tau", action="store_true",
+                   help="Learn temperature τ during training")
+
+    opt = p.parse_args()
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(opt.gpu)
+    return opt
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2.  Model: CosineClassifier head + GMBM SimpleConvNet backbone
+# ══════════════════════════════════════════════════════════════════════════════
+
+class CosineClassifier(nn.Module):
+    """
+    Replaces GMBM's nn.Linear(128, 10) head.
+
+    logit_y = cos(W_y, z) / τ  =  (W_y_norm · z_norm) / τ
+    """
+
+    def __init__(self, in_features: int, num_classes: int,
+                 tau: float = 0.1, learn_tau: bool = False):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(num_classes, in_features))
+        nn.init.xavier_uniform_(self.weight)
+
+        if learn_tau:
+            self.log_tau   = nn.Parameter(torch.tensor(float(np.log(tau))))
+            self.learn_tau = True
+        else:
+            self.register_buffer("tau_val", torch.tensor(tau))
+            self.learn_tau = False
+
+    @property
+    def tau(self) -> torch.Tensor:
+        if self.learn_tau:
+            return torch.clamp(self.log_tau.exp(), min=1e-3, max=10.0)
+        return self.tau_val
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        W_n = F.normalize(self.weight, p=2, dim=1)   # (C, d)
+        z_n = F.normalize(z,           p=2, dim=1)   # (B, d)
+        return (z_n @ W_n.T) / self.tau              # (B, C)
+
+    def extra_repr(self) -> str:
+        return (f"in={self.weight.shape[1]}, "
+                f"out={self.weight.shape[0]}, "
+                f"tau={self.tau.item():.4f}, learn_tau={self.learn_tau}")
+
+
+class SimpleConvNetCosine(nn.Module):
+    """
+    Identical feature extractor to GMBM's SimpleConvNet.
+    ONLY the final nn.Linear(128, 10) head is replaced by CosineClassifier.
+
+    forward() returns (logits, feats) — same signature as GMBM.
+    feats[-1] is the RAW (un-normalised) 128-d penultimate vector.
+    SVD operates on feats[-1] (raw magnitudes carry bias signal).
+    CosineClassifier normalises internally before scoring.
+    """
+
+    def __init__(self, kernel_size: int = 7, tau: float = 0.1,
+                 learn_tau: bool = False):
+        super().__init__()
+        padding = kernel_size // 2
+        layers = [
+            nn.Conv2d(3,   16,  kernel_size, padding=padding),
+            nn.BatchNorm2d(16),  nn.ReLU(inplace=True),
+            nn.Conv2d(16,  32,  kernel_size, padding=padding),
+            nn.BatchNorm2d(32),  nn.ReLU(inplace=True),
+            nn.Conv2d(32,  64,  kernel_size, padding=padding),
+            nn.BatchNorm2d(64),  nn.ReLU(inplace=True),
+            nn.Conv2d(64, 128,  kernel_size, padding=padding),
+            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
+        ]
+        self.extracter = nn.Sequential(*layers)
+        self.avgpool   = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc        = CosineClassifier(128, 10, tau=tau, learn_tau=learn_tau)
+        self.dim_in    = 128
+
+        print(f"SimpleConvNetCosine: kernel_size={kernel_size}, "
+              f"tau_cos={tau}, learn_tau={learn_tau}")
+
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode="fan_out",
+                                        nonlinearity="relu")
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias,   0)
+
+    def forward(self, x: torch.Tensor):
+        feats = [None] * 5
+        x = self.extracter[0](x);  x = self.extracter[1](x);  x = self.extracter[2](x)
+        feats[0] = x
+        x = self.extracter[3](x);  x = self.extracter[4](x);  x = self.extracter[5](x)
+        feats[1] = x
+        x = self.extracter[6](x);  x = self.extracter[7](x);  x = self.extracter[8](x)
+        feats[2] = x
+        x = self.extracter[9](x);  x = self.extracter[10](x); x = self.extracter[11](x)
+        feats[3] = x
+        x = self.avgpool(x)
+        feats[4] = torch.flatten(x, 1)   # (B, 128) — RAW, un-normalised
+        logits   = self.fc(feats[4])      # CosineClassifier normalises internally
+        return logits, feats
+
+    def get_feature(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.extracter(x)
+        x = self.avgpool(x)
+        return torch.flatten(x, 1)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3.  SVD Suppression  (Stage 1)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@torch.no_grad()
+def svd_suppress(fc_weight: torch.Tensor, Z: torch.Tensor,
+                 tau: float, decay_factor: float) -> int:
+    Z_np = Z.float().cpu().numpy()
+    Z_c  = Z_np - Z_np.mean(axis=0, keepdims=True)
+
+    _, S, Vt     = np.linalg.svd(Z_c, full_matrices=False)
+    V            = Vt.T                                      # (D, r)
+    n_dirs       = max(1, int(np.ceil(tau * len(S))))
+    top_idx      = np.argsort(S)[::-1][:n_dirs]
+    bias_scores  = np.linalg.norm(V[:, top_idx], axis=1)    # (D,)
+    threshold    = np.percentile(bias_scores, 100.0 * (1.0 - tau))
+    high_bias    = np.where(bias_scores >= threshold)[0]
+
+    fc_weight[:, high_bias] *= decay_factor
+    return int(len(high_bias))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4.  Training loop
+# ══════════════════════════════════════════════════════════════════════════════
+
+def train(train_loader, model, criterion, optimizer, opt):
+    """
+    One epoch:
+      Stage 1 — SVD suppression on cosine-classifier weight (post gradient step)
+      Stage 2 — Cosine head runs automatically inside model.forward()
+    """
+    model.train()
+    avg_loss     = AverageMeter()
+    avg_clloss   = AverageMeter()
+    n_suppressed = AverageMeter()
+
+    for images, labels, biases, biases2, _ in train_loader:
+        optimizer.zero_grad()
+        images = images.cuda()
+        labels = labels.cuda()
+        bsz    = labels.shape[0]
+
+        logits, feats = model(images)
+
+        loss_cl = criterion(logits, labels)
+        loss_cl.backward()
+        optimizer.step()
+
+        # ── Stage 1: SVD suppression (post-step, no gradient) ────────────────
+        n_sup = svd_suppress(
+            fc_weight    = model.fc.weight.data,   # CosineClassifier.weight (10, 128)
+            Z            = feats[-1].detach(),
+            tau          = opt.tau,
+            decay_factor = opt.decay_factor,
+        )
+
+        avg_loss.update(loss_cl.item(), bsz)
+        avg_clloss.update(loss_cl.item(), bsz)
+        n_suppressed.update(n_sup, 1)
+
+    return avg_loss.avg, avg_clloss.avg, n_suppressed.avg
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5.  Validation — exact GMBM protocol
+# ══════════════════════════════════════════════════════════════════════════════
+
+def validate(val_loader, model):
+    """
+    Identical signature to GMBM's validate() in cmnist/train_biased_mnist.py:
+      Returns (top1_acc, unbiased_acc_bias1, unbiased_acc_bias2)
+    """
+    model.eval()
+    top1   = AverageMeter()
+    meter1 = MultiDimAverageMeter(dims=(10, 10))
+    meter2 = MultiDimAverageMeter(dims=(10, 10))
+
+    with torch.no_grad():
+        for images, labels, biases, biases2, _ in val_loader:
+            images  = images.cuda()
+            labels  = labels.cuda()
+            biases  = biases.cuda()
+            biases2 = biases2.cuda()
+            bsz     = labels.shape[0]
+
+            output, _ = model(images)
+            preds     = output.argmax(dim=1)
+
+            (acc1,) = accuracy(output, labels, topk=(1,))
+            top1.update(acc1[0], bsz)
+
+            corrects = (preds == labels).long()
+            meter1.add(corrects.cpu(),
+                       torch.stack([labels.cpu(), biases.cpu()],  dim=1))
+            meter2.add(corrects.cpu(),
+                       torch.stack([labels.cpu(), biases2.cpu()], dim=1))
+
+    return top1.avg, meter1.get_unbiased_acc(), meter2.get_unbiased_acc()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6.  Full evaluation — MABA (base / weighted / threshold) + SBA
+# ══════════════════════════════════════════════════════════════════════════════
+
+@torch.no_grad()
+def full_evaluate(model, train_loader, eval_loader, device, split_name="test"):
+    model.eval()
+
+    # ── gather train attributes ────────────────────────────────────────────
+    tr_labels, tr_b1, tr_b2 = [], [], []
+    for _, lbl, b1, b2, _ in train_loader:
+        tr_labels.extend(lbl.numpy())
+        tr_b1.extend(b1.numpy())
+        tr_b2.extend(b2.numpy())
+    tr_labels = np.array(tr_labels, dtype=np.int64)
+    tr_b1     = np.array(tr_b1,     dtype=np.int64)
+    tr_b2     = np.array(tr_b2,     dtype=np.int64)
+
+    # ── gather eval predictions ───────────────────────────────────────────
+    ev_preds, ev_labels, ev_b1, ev_b2 = [], [], [], []
+    for images, labels, b1, b2, _ in eval_loader:
+        images = images.to(device)
+        logits, _ = model(images)
+        preds = logits.argmax(dim=1).cpu().numpy()
+        ev_preds.extend(preds)
+        ev_labels.extend(labels.numpy())
+        ev_b1.extend(b1.numpy())
+        ev_b2.extend(b2.numpy())
+
+    preds  = np.array(ev_preds,  dtype=np.int64)
+    labels = np.array(ev_labels, dtype=np.int64)
+    b1     = np.array(ev_b1,     dtype=np.int64)
+    b2     = np.array(ev_b2,     dtype=np.int64)
+
+    overall = float((preds == labels).mean() * 100)
+
+    # MABA (base)
+    maba_avg, maba_var, n_grp = compute_maba(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2
+    )
+    # MABA (weighted)
+    maba_w_avg, _ = compute_maba_weighted(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2
+    )
+    # MABA (threshold min_support=5)
+    maba_t_avg, maba_t_var = compute_maba_threshold(
+        preds, tr_labels, tr_b1, tr_b2, labels, b1, b2, min_support=5
+    )
+    # SBA
+    sba, _ = compute_sba(preds, labels, b1, b2)
+
+    return {
+        "split":           split_name,
+        "overall_acc":     overall,
+        "maba_avg":        maba_avg,
+        "maba_var":        maba_var,
+        "maba_n_groups":   n_grp,
+        "maba_weighted":   maba_w_avg,
+        "maba_thresh_avg": maba_t_avg,
+        "maba_thresh_var": maba_t_var,
+        "sba":             sba,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 7.  main()
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    opt = parse_option()
+
+    exp_name = (
+        f"svd-cosine_mnist_corrA{opt.corr1}-corrB{opt.corr2}"
+        f"-{opt.exp_name}-lr{opt.lr}-bs{opt.bs}-seed{opt.seed}"
+        f"-tau{opt.tau}-decay{opt.decay_factor}-taucos{opt.tau_cos}"
+    )
+    opt.exp_name = exp_name
+
+    output_dir = f"Results-svd-cosine/{exp_name}"
+    save_path  = Path(output_dir)
+    save_path.mkdir(parents=True, exist_ok=True)
+    (save_path / "checkpoints").mkdir(parents=True, exist_ok=True)
+
+    set_logging(exp_name, "INFO", str(save_path))
+    set_seed(opt.seed)
+    logging.info(f"save_path: {save_path}")
+    logging.info(
+        f"Method config:\n"
+        f"  SVD    — tau={opt.tau}, decay_factor={opt.decay_factor}\n"
+        f"  Cosine — tau_cos={opt.tau_cos}, learn_tau={opt.learn_tau}"
+    )
+
+    np.set_printoptions(precision=3)
+    torch.set_printoptions(precision=3)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # ── Data loaders (identical to GMBM) ─────────────────────────────────
+    root = opt.data_root
+    train_loader = get_color_mnist(
+        root, batch_size=opt.bs,
+        data_label_correlation1=opt.corr1,
+        data_label_correlation2=opt.corr2,
+        n_confusing_labels=9, split="train",
+        seed=opt.seed, aug=True, ratio=opt.ratio,
+    )
+    logging.info(
+        f"confusion_matrix (bias-1)\n"
+        f"  original:\n{train_loader.dataset.confusion_matrix_org}\n"
+        f"  normalised:\n{train_loader.dataset.confusion_matrix}"
+    )
+
+    val_loaders = {
+        "valid": get_color_mnist(
+            root, batch_size=256,
+            data_label_correlation1=0.1, data_label_correlation2=0.1,
+            n_confusing_labels=9, split="train_val",
+            seed=opt.seed, aug=False,
+        ),
+        "test": get_color_mnist(
+            root, batch_size=256,
+            data_label_correlation1=0.1, data_label_correlation2=0.1,
+            n_confusing_labels=9, split="valid",
+            seed=opt.seed, aug=False,
+        ),
+    }
+
+    # ── Model ─────────────────────────────────────────────────────────────
+    model = SimpleConvNetCosine(
+        kernel_size=7, tau=opt.tau_cos, learn_tau=opt.learn_tau
+    ).cuda()
+
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(model.parameters(), lr=opt.lr)
+    # GMBM uses no LR decay milestones for CMNIST
+    scheduler = optim.lr_scheduler.MultiStepLR(optimizer, milestones=[], gamma=0.1)
+
+    logging.info(
+        "\n"
+        "╔══════════════════════════════════════════════════════════╗\n"
+        "║  METHOD: SVD Neuron Suppression + Cosine Classifier      ║\n"
+        "║  Stage 1 — SVD Suppression (every mini-batch):           ║\n"
+        "║    · Thin SVD of penultimate features Z                  ║\n"
+        "║    · Flag dims aligned with top-τ variance directions    ║\n"
+        "║    · Soft-decay their CosineClassifier weight columns    ║\n"
+        "║  Stage 2 — Cosine Classifier (architecture):             ║\n"
+        "║    · logit_y = cos(W_y, z) / τ_cos                      ║\n"
+        "║    · Magnitude completely ignored → direction only       ║\n"
+        "╚══════════════════════════════════════════════════════════╝"
+    )
+
+    # ── Training loop (same tracking as GMBM) ────────────────────────────
+    best_accs   = {"valid1": 0.0, "test1": 0.0, "valid2": 0.0, "test2": 0.0}
+    best_epochs = {k: 0 for k in best_accs}
+    best_stats  = {}
+    start_time  = time.time()
+
+    for epoch in range(1, opt.epochs + 1):
+        logging.info(f"[{epoch}/{opt.epochs}] LR: {scheduler.get_last_lr()[0]:.6f}")
+
+        loss, cl_loss, n_sup_avg = train(
+            train_loader, model, criterion, optimizer, opt
+        )
+        logging.info(
+            f"[{epoch}/{opt.epochs}] "
+            f"Loss: {loss:.4f}  CE(cosine): {cl_loss:.4f}  "
+            f"AvgSuppressedDims/batch: {n_sup_avg:.1f}  "
+            f"tau_cos: {model.fc.tau.item():.4f}"
+        )
+        scheduler.step()
+
+        # ── Per-epoch validation (same as GMBM) ──────────────────────────
+        _, ub_train1, ub_train2 = validate(train_loader, model)
+        logging.info(
+            f"Train unbiased acc — bias1: {ub_train1.item()*100:.2f}%  "
+            f"bias2: {ub_train2.item()*100:.2f}%"
+        )
+
+        stats = {"epoch": epoch}
+        for key, vloader in val_loaders.items():
+            _, acc_ub1, acc_ub2 = validate(vloader, model)
+            stats[f"{key}1/acc_unbiased"] = acc_ub1.item() * 100
+            stats[f"{key}2/acc_unbiased"] = acc_ub2.item() * 100
+
+        logging.info(f"[{epoch}/{opt.epochs}] {pretty_dict(**stats)}")
+
+        # ── Best-model tracking (same keys as GMBM) ───────────────────────
+        for tag in best_accs:
+            val = stats[f"{tag}/acc_unbiased"]
+            if val > best_accs[tag]:
+                best_accs[tag]   = val
+                best_epochs[tag] = epoch
+                best_stats[tag]  = pretty_dict(
+                    **{f"best_{tag}_{k}": v for k, v in stats.items()}
+                )
+                save_model(model, optimizer, opt, epoch,
+                           str(save_path / "checkpoints" / f"best_{tag}.pth"))
+            logging.info(
+                f"[{epoch}/{opt.epochs}] best {tag}: "
+                f"{best_accs[tag]:.3f}% @ epoch {best_epochs[tag]}  "
+                f"stats: {best_stats.get(tag, {})}"
+            )
+
+    # ── Final comprehensive evaluation ───────────────────────────────────
+    logging.info(f"\n{'═'*70}")
+    logging.info("FINAL EVALUATION — loading best_test1 model")
+    logging.info(f"{'═'*70}")
+
+    best_ckpt = str(save_path / "checkpoints" / "best_test1.pth")
+    if Path(best_ckpt).exists():
+        model.load_state_dict(load_model(best_ckpt))
+        logging.info(f"Loaded checkpoint: {best_ckpt}")
+
+    for split_name, loader in [("valid", val_loaders["valid"]),
+                                ("test",  val_loaders["test"])]:
+        res = full_evaluate(model, train_loader, loader, device, split_name)
+        logging.info(f"\n{'─'*70}")
+        logging.info(f"[FINAL] {split_name.upper()}")
+        logging.info(f"  Overall Acc          : {res['overall_acc']:.4f}%")
+        logging.info(f"  MABA (base)          : avg={res['maba_avg']:.4f}  "
+                     f"var={res['maba_var']:.4f}  n={res['maba_n_groups']}")
+        logging.info(f"  MABA (weighted avg)  : {res['maba_weighted']:.4f}")
+        logging.info(f"  MABA (threshold=5)   : avg={res['maba_thresh_avg']:.4f}  "
+                     f"var={res['maba_thresh_var']:.4f}")
+        logging.info(f"  SBA                  : {res['sba']:.4f}")
+        logging.info(f"{'─'*70}")
+
+    total_time = str(datetime.timedelta(seconds=int(time.time() - start_time)))
+    logging.info(f"Total training time: {total_time}")
+
+    # Save last checkpoint
+    save_model(model, optimizer, opt, opt.epochs,
+               str(save_path / "checkpoints" / "last.pth"))
+
+
+if __name__ == "__main__":
+    main()
+
+
+================================================
+FILE: data/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: data/biased_mnist.py
+================================================
+"""ReBias
+Copyright (c) 2020-present NAVER Corp.
+MIT license
+
+Python implementation of Biased-MNIST.
+"""
+import logging
+import os
+import pickle
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+from datasets.utils import (
+    TwoCropTransform,
+    get_confusion_matrix,
+    get_unsup_confusion_matrix,
+)
+from torch.utils import data
+from torchvision import transforms
+from torchvision.datasets import MNIST
+import random
+
+
+class BiasedMNIST(MNIST):
+    """A base class for Biased-MNIST.
+    We manually select ten colours to synthetic colour bias. (See `COLOUR_MAP` for the colour configuration)
+    Usage is exactly same as torchvision MNIST dataset class.
+
+    You have two paramters to control the level of bias.
+
+    Parameters
+    ----------
+    root : str
+        path to MNIST dataset.
+    data_label_correlation : float, default=1.0
+        Here, each class has the pre-defined colour (bias).
+        data_label_correlation, or `rho` controls the level of the dataset bias.
+
+        A sample is coloured with
+            - the pre-defined colour with probability `rho`,
+            - coloured with one of the other colours with probability `1 - rho`.
+              The number of ``other colours'' is controlled by `n_confusing_labels` (default: 9).
+        Note that the colour is injected into the background of the image (see `_binary_to_colour`).
+
+        Hence, we have
+            - Perfectly biased dataset with rho=1.0
+            - Perfectly unbiased with rho=0.1 (1/10) ==> our ``unbiased'' setting in the test time.
+        In the paper, we explore the high correlations but with small hints, e.g., rho=0.999.
+
+    n_confusing_labels : int, default=9
+        In the real-world cases, biases are not equally distributed, but highly unbalanced.
+        We mimic the unbalanced biases by changing the number of confusing colours for each class.
+        In the paper, we use n_confusing_labels=9, i.e., during training, the model can observe
+        all colours for each class. However, you can make the problem harder by setting smaller n_confusing_labels, e.g., 2.
+        We suggest to researchers considering this benchmark for future researches.
+    """
+
+    COLOUR_MAP = [
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [225, 225, 0],
+        [225, 0, 225],
+        [0, 255, 255],
+        [255, 128, 0],
+        [255, 0, 128],
+        [128, 0, 255],
+        [128, 128, 128],
+    ]
+
+    COLOUR_MAP2 = [
+        [255, 50, 50],
+        [50, 255, 50],
+        [50, 50, 255],
+        [225, 225, 50],
+        [225, 50, 225],
+        [50, 255, 255],
+        [255, 128, 50],
+        [255, 50, 128],
+        [128, 50, 255],
+        [50, 50, 50],
+    ]
+
+    def __init__(
+        self,
+        root,
+        bias_feature_root="./biased_feats",
+        split="train",
+        transform=None,
+        target_transform=None,
+        download=False,
+        data_label_correlation1=1.0,
+        data_label_correlation2=1.0,
+        n_confusing_labels=9,
+        seed=1,
+        load_bias_feature=False,
+        train_corr=None,
+    ):
+        assert split in ["train", "valid"]
+        train = split in ["train"]
+        super().__init__(
+            root,
+            train=train,
+            transform=transform,
+            target_transform=target_transform,
+            download=download,
+        )
+
+        self.load_bias_feature = load_bias_feature
+        if self.load_bias_feature:
+            if train_corr:
+                bias_feature_dir = f"{bias_feature_root}/train{train_corr}-corrA{data_label_correlation1}-corrB{data_label_correlation2}-seed{seed}"
+                logging.info(f"load bias feature: {bias_feature_dir}")
+                self.bias_features = torch.load(f"{bias_feature_dir}/bias_feats.pt")
+                self.marginal = torch.load(f"{bias_feature_dir}/marginal.pt")
+            else:
+                bias_feature_dir = f"{bias_feature_root}/color_mnist-corrA{data_label_correlation1}-corrB{data_label_correlation2}-seed{seed}"
+                logging.info(f"load bias feature: {bias_feature_dir}")
+                self.bias_features = torch.load(f"{bias_feature_dir}/bias_feats.pt")
+                self.marginal = torch.load(f"{bias_feature_dir}/marginal.pt")
+
+        save_path = (
+            Path(root)
+            / "pickles"
+            / f"color_mnist-corrA{data_label_correlation1}-corrB{data_label_correlation2}-seed{seed}"
+            / split
+        )
+        if save_path.is_dir():
+            logging.info(f"use existing color_mnist from {save_path}")
+            self.data = pickle.load(open(save_path / "data.pkl", "rb"))
+            self.targets = pickle.load(open(save_path / "targets.pkl", "rb"))
+            self.biased_targets = pickle.load(
+                open(save_path / "biased_targets.pkl", "rb")
+            )
+            self.biased_targets2 = pickle.load(
+                open(save_path / "biased_targets2.pkl", "rb")
+            )
+        else:
+            self.random = True
+
+            self.data_label_correlation1 = data_label_correlation1
+            self.data_label_correlation2 = data_label_correlation2
+            self.n_confusing_labels = n_confusing_labels
+            self.biased_targets = torch.zeros_like(self.targets)
+            self.biased_targets2 = torch.zeros_like(self.targets)
+            self.data = self.data.unsqueeze(-1).expand(-1, -1, -1, 3)
+
+            self.build_biased_mnist("bg")
+
+            self.build_biased_mnist("fg")
+            indices = np.arange(len(self.data))
+            self._shuffle(indices)
+
+            self.data = self.data[indices].numpy()
+            self.targets = self.targets[indices]
+            self.biased_targets = self.biased_targets[indices]
+            self.biased_targets2 = self.biased_targets2[indices]
+
+            logging.info(f"save color_mnist to {save_path}")
+            save_path.mkdir(parents=True, exist_ok=True)
+            pickle.dump(self.data, open(save_path / "data.pkl", "wb"))
+            pickle.dump(self.targets, open(save_path / "targets.pkl", "wb"))
+            pickle.dump(
+                self.biased_targets, open(save_path / "biased_targets.pkl", "wb")
+            )
+            pickle.dump(
+                self.biased_targets2, open(save_path / "biased_targets2.pkl", "wb")
+            )
+
+        if load_bias_feature:
+            (
+                self.confusion_matrix_org,
+                self.confusion_matrix,
+            ) = get_unsup_confusion_matrix(
+                num_classes=10,
+                targets=self.targets,
+                biases=self.biased_targets,
+                marginals=self.marginal,
+            )
+        else:
+            (
+                self.confusion_matrix_org,
+                self.confusion_matrix,
+                self.confusion_matrix_by,
+            ) = get_confusion_matrix(
+                num_classes=10, targets=self.targets, biases=self.biased_targets
+            )
+            (
+                self.confusion_matrix_org2,
+                self.confusion_matrix2,
+                self.confusion_matrix_by2,
+            ) = get_confusion_matrix(
+                num_classes=10, targets=self.targets, biases=self.biased_targets2
+            )
+
+    @property
+    def raw_folder(self):
+        return os.path.join(self.root, "raw")
+
+    @property
+    def processed_folder(self):
+        return os.path.join(self.root, "processed")
+
+    def _shuffle(self, iteratable):
+        if self.random:
+            np.random.shuffle(iteratable)
+
+    def _make_biased_mnist(self, indices, label, attribute):
+        raise NotImplementedError
+
+    def _update_bias_indices(self, bias_indices, label, data_label_correlation):
+        if self.n_confusing_labels > 9 or self.n_confusing_labels < 1:
+            raise ValueError(self.n_confusing_labels)
+
+        indices = np.where((self.targets == label).numpy())[0]
+        self._shuffle(indices)
+        indices = torch.LongTensor(indices)
+
+        n_samples = len(indices)
+        n_correlated_samples = int(n_samples * data_label_correlation)
+        n_decorrelated_per_class = int(
+            np.ceil((n_samples - n_correlated_samples) / (self.n_confusing_labels))
+        )
+
+        correlated_indices = indices[:n_correlated_samples]
+        bias_indices[label] = torch.cat([bias_indices[label], correlated_indices])
+
+        decorrelated_indices = torch.split(
+            indices[n_correlated_samples:], n_decorrelated_per_class
+        )
+
+        other_labels = [
+            _label % 10
+            for _label in range(label + 1, label + 1 + self.n_confusing_labels)
+        ]
+        self._shuffle(other_labels)
+
+        for idx, _indices in enumerate(decorrelated_indices):
+            _label = other_labels[idx]
+            bias_indices[_label] = torch.cat([bias_indices[_label], _indices])
+
+    def build_biased_mnist(self, attribute="fg"):
+        """Build biased MNIST."""
+        n_labels = self.targets.max().item() + 1
+
+        bias_indices = {label: torch.LongTensor() for label in range(n_labels)}
+        if attribute == "fg":
+            data_label_correlation = self.data_label_correlation1
+        elif attribute == "bg":
+            data_label_correlation = self.data_label_correlation2
+        for label in range(n_labels):
+            self._update_bias_indices(bias_indices, label, data_label_correlation)
+        cloned_data = self.data.clone()
+        for bias_label, indices in bias_indices.items():
+            _data, _ = self._make_biased_mnist(indices, bias_label, attribute)
+            cloned_data[indices] = _data
+            if attribute == "bg":
+                self.biased_targets[indices] = torch.LongTensor(
+                    [bias_label] * len(indices)
+                )
+            else:
+                self.biased_targets2[indices] = torch.LongTensor(
+                    [bias_label] * len(indices)
+                )
+        self.data = cloned_data
+        return
+
+    def __getitem__(self, index):
+        img, target, bias, bias2 = (
+            self.data[index],
+            int(self.targets[index]),
+            int(self.biased_targets[index]),
+            int(self.biased_targets2[index]),
+        )
+        img = Image.fromarray(img.astype(np.uint8), mode="RGB")
+
+        if self.transform is not None:
+            img = self.transform(img)
+
+        if self.target_transform is not None:
+            target = self.target_transform(target)
+
+        if self.load_bias_feature:
+            bias_feat = self.bias_features[index]
+            return img, target, bias, bias2, index, bias_feat
+        else:
+            return img, target, bias, bias2, index
+
+
+class ColourBiasedMNIST(BiasedMNIST):
+    def __init__(
+        self,
+        root,
+        bias_feature_root="./biased_feats",
+        split="train",
+        transform=None,
+        target_transform=None,
+        download=False,
+        data_label_correlation1=1.0,
+        data_label_correlation2=1.0,
+        n_confusing_labels=9,
+        seed=1,
+        load_bias_feature=False,
+        train_corr=None,
+    ):
+        super(ColourBiasedMNIST, self).__init__(
+            root,
+            bias_feature_root=bias_feature_root,
+            split=split,
+            transform=transform,
+            target_transform=target_transform,
+            download=download,
+            data_label_correlation1=data_label_correlation1,
+            data_label_correlation2=data_label_correlation2,
+            n_confusing_labels=n_confusing_labels,
+            seed=seed,
+            load_bias_feature=load_bias_feature,
+            train_corr=train_corr,
+        )
+
+    def _binary_to_colour(self, data, colour):
+        fg_data = torch.zeros_like(data)
+        fg_pixel_indices = data != 0
+        fg_data[fg_pixel_indices] = 255
+
+        bg_data = torch.zeros_like(data)
+        bg_pixel_indices_0 = data == 0
+        bg_data[bg_pixel_indices_0] = 1
+
+        bg_data = bg_data * torch.ByteTensor(colour).view(1, 1, 1, 3)
+
+        data = fg_data + bg_data
+        return data
+
+    def _binary_to_colour2(self, data, colour):
+        fg_data = torch.zeros_like(data)
+        white_pixel_indices = data == 255
+
+        white_pixel_indices = (
+            white_pixel_indices[:, :, :, 0]
+            & white_pixel_indices[:, :, :, 1]
+            & white_pixel_indices[:, :, :, 2]
+        )
+
+        fg_data[white_pixel_indices] = 1
+
+        black_pixel_indices = fg_data == 0
+        black_pixel_indices = (
+            black_pixel_indices[:, :, :, 0]
+            & black_pixel_indices[:, :, :, 1]
+            & black_pixel_indices[:, :, :, 2]
+        )
+
+        bg_data = torch.zeros_like(data)
+        bg_data[black_pixel_indices] = data[black_pixel_indices]
+        fg_data = fg_data * torch.ByteTensor(colour)
+        data = fg_data + bg_data
+        return data
+
+    def _make_biased_mnist(self, indices, label, attribute):
+        if attribute == "bg":
+            return (
+                self._binary_to_colour(self.data[indices], self.COLOUR_MAP[label]),
+                self.targets[indices],
+            )
+        elif attribute == "fg":
+            return (
+                self._binary_to_colour2(
+                    self.data[indices],
+                    self.COLOUR_MAP2[(label + 1) % 10],
+                ),
+                self.targets[indices],
+            )
+        else:
+            raise ValueError(attribute)
+
+
+def get_color_mnist(
+    root,
+    batch_size,
+    data_label_correlation1,
+    data_label_correlation2,
+    n_confusing_labels=9,
+    split="train",
+    num_workers=4,
+    seed=1,
+    aug=True,
+    two_crop=False,
+    ratio=0,
+    bias_feature_root="./biased_feats",
+    load_bias_feature=False,
+    given_y=True,
+    train_corr=None,
+):
+    logging.info(
+        f"get_color_mnist - split: {split}, aug: {aug}, given_y: {given_y}, ratio: {ratio}"
+    )
+    normalize = transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5))
+    if aug:
+        prob = 0.5
+        train_transform = transforms.Compose(
+            [
+                transforms.RandomApply(
+                    [
+                        transforms.RandomResizedCrop(28, scale=(0.75, 1)),
+                    ],
+                    p=prob,
+                ),
+                transforms.RandomApply(
+                    [
+                        transforms.RandomRotation(20),
+                    ],
+                    p=prob,
+                ),
+                transforms.RandomApply(
+                    [
+                        transforms.RandomAffine(20),
+                    ],
+                    p=prob,
+                ),
+                transforms.ToTensor(),
+                normalize,
+            ]
+        )
+    else:
+        train_transform = transforms.Compose([transforms.ToTensor(), normalize])
+    if two_crop:
+        train_transform = TwoCropTransform(train_transform)
+
+    if split == "train_val":
+        dataset = ColourBiasedMNIST(
+            root,
+            split="train",
+            transform=train_transform,
+            download=True,
+            data_label_correlation1=data_label_correlation1,
+            data_label_correlation2=data_label_correlation2,
+            n_confusing_labels=n_confusing_labels,
+            seed=seed,
+            load_bias_feature=load_bias_feature,
+            train_corr=train_corr,
+        )
+
+        indices = list(range(len(dataset)))
+        split_n = int(np.floor(0.1 * len(dataset)))
+        np.random.shuffle(indices)
+        valid_idx = indices[:split_n]
+        valid_sampler = data.sampler.SubsetRandomSampler(valid_idx)
+
+        dataloader = data.DataLoader(
+            dataset=dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            sampler=valid_sampler,
+            num_workers=num_workers,
+            pin_memory=True,
+            drop_last=False,
+        )
+
+        return dataloader
+
+    else:
+        dataset = ColourBiasedMNIST(
+            root,
+            bias_feature_root=bias_feature_root,
+            split=split,
+            transform=train_transform,
+            download=True,
+            data_label_correlation1=data_label_correlation1,
+            data_label_correlation2=data_label_correlation2,
+            n_confusing_labels=n_confusing_labels,
+            seed=seed,
+            load_bias_feature=load_bias_feature,
+            train_corr=train_corr,
+        )
+
+        def clip_max_ratio(score):
+            upper_bd = score.min() * ratio
+            return np.clip(score, None, upper_bd)
+
+        if ratio != 0:
+            if load_bias_feature:
+                weights = dataset.marginal
+            else:
+                if given_y:
+                    weights = [
+                        1 / dataset.confusion_matrix_by[c, b]
+                        for c, b in zip(dataset.targets, dataset.biased_targets)
+                    ]
+                    weights2 = [
+                        1 / dataset.confusion_matrix_by2[c, b]
+                        for c, b in zip(dataset.targets, dataset.biased_targets2)
+                    ]
+                    weights = weights + weights2
+                else:
+                    weights = [
+                        1 / dataset.confusion_matrix[b, c]
+                        for c, b in zip(dataset.targets, dataset.biased_targets)
+                    ]
+                    weights2 = [
+                        1 / dataset.confusion_matrix2[b, c]
+                        for c, b in zip(dataset.targets, dataset.biased_targets2)
+                    ]
+                weights = [max(w1, w2) for w1, w2 in zip(weights, weights2)]
+
+            if ratio > 0:
+                weights = clip_max_ratio(np.array(weights))
+            sampler = data.WeightedRandomSampler(
+                weights, len(weights), replacement=True
+            )
+        else:
+            sampler = None
+
+        dataloader = data.DataLoader(
+            dataset=dataset,
+            batch_size=batch_size,
+            shuffle=True if sampler is None and split == "train" else False,
+            sampler=sampler,
+            num_workers=num_workers,
+            pin_memory=True,
+            drop_last=split == "train",
+        )
+
+        return dataloader
+
+
+================================================
+FILE: data/celeba_org.py
+================================================
+import os
+import pandas as pd
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from PIL import Image
+from sklearn.model_selection import train_test_split
+from datasets.utils import (
+    TwoCropTransform,
+    get_confusion_matrix,
+    get_unsup_confusion_matrix,
+)
+import torch
+import numpy as np
+
+
+class CelebaDataset(Dataset):
+    """Custom Dataset for loading CelebA face images"""
+
+    def __init__(
+        self,
+        csv_df,
+        data_dir,
+        transform=None,
+        get_path=False,
+    ):
+        self.data_dir = data_dir
+
+        self.img_names = csv_df.index.values
+        att1 = "Wearing_Lipstick"
+        att2 = "Heavy_Makeup"
+        csv_df = csv_df.copy()
+        csv_df.loc[csv_df["Male"] == -1, "Male"] = 0
+        csv_df.loc[csv_df[att1] == -1, att1] = 0
+        csv_df.loc[csv_df[att2] == -1, att2] = 0
+        self.y = csv_df["Male"].values
+        self.bias1 = csv_df[att1].values
+        self.bias2 = csv_df[att2].values
+        self.transform = transform
+        self.get_path = get_path
+
+        data = {"labels": self.y, "biases1": self.bias1, "biases2": self.bias2}
+        df = pd.DataFrame(data)
+
+        cooccurrence_1 = pd.crosstab(df["labels"], df["biases1"], normalize="index")
+        cooccurrence_2 = pd.crosstab(df["labels"], df["biases2"], normalize="index")
+        df["biases_combined"] = df["biases1"] + df["biases2"]
+        cooccurrence_3 = pd.crosstab(
+            df["labels"], df["biases_combined"], normalize="index"
+        )
+
+        (
+            self.confusion_matrix_org,
+            self.confusion_matrix,
+            self.confusion_matrix_by,
+        ) = get_confusion_matrix(
+            num_classes=2,
+            targets=torch.from_numpy(self.y),
+            biases=torch.from_numpy(self.bias1),
+        )
+
+    def __getitem__(self, index):
+        img_path = os.path.join(self.data_dir, self.img_names[index])
+        img = Image.open(img_path)
+        img = self.transform(img) if self.transform else img
+
+        label = self.y[index]
+
+        return_values = [img, label, self.bias1[index], self.bias2[index]]
+        if self.get_path:
+            return_values.append(img_path)
+
+        return tuple(return_values)
+
+    def __len__(self):
+        return self.y.shape[0]
+
+
+def get_dataloaders(
+    data_dir, csv_dir, precrop=256, crop=224, bs=64, nw=4, split=0.9, twocrop=False
+):
+    transform_train = transforms.Compose(
+        [
+            transforms.Resize((crop, crop)),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+            transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        ]
+    )
+    if twocrop:
+        transform_cont_train = TwoCropTransform(transform_train)
+
+    transform_test = transforms.Compose(
+        [
+            transforms.Resize((crop, crop)),
+            transforms.ToTensor(),
+            transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        ]
+    )
+
+    df = pd.read_csv(
+        csv_dir,
+        sep=r"\s+",
+        skiprows=1,
+    )
+
+    train_set, test_set = train_test_split(df, train_size=split, random_state=42)
+
+    train_data = CelebaDataset(train_set, data_dir, transform_train)
+    test_data = CelebaDataset(test_set, data_dir, transform_test)
+    train_loader = DataLoader(
+        dataset=train_data, batch_size=bs, shuffle=True, num_workers=nw
+    )
+    test_loader = DataLoader(
+        dataset=test_data, batch_size=bs, shuffle=False, num_workers=nw
+    )
+    if twocrop:
+        cont_train_data = CelebaDataset(train_set, data_dir, transform_cont_train)
+        cont_train_loader = DataLoader(
+            dataset=cont_train_data, batch_size=bs, shuffle=True, num_workers=nw
+        )
+        return train_loader, cont_train_loader, test_loader
+    else:import os
+import pandas as pd
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from PIL import Image
+from sklearn.model_selection import train_test_split
+from datasets.utils import (
+    TwoCropTransform,
+    get_confusion_matrix,
+    get_unsup_confusion_matrix,
+)
+import torch
+import numpy as np
+
+
+class CelebaDataset(Dataset):
+    """Custom Dataset for loading CelebA face images"""
+
+    def __init__(
+        self,
+        csv_df,
+        data_dir,
+        transform=None,
+        get_path=False,
+    ):
+        self.data_dir = data_dir
+
+        # FIX: csv_df.index is a RangeIndex (integers 0,1,2,...) after
+        # train_test_split resets nothing — the image filenames live in
+        # the FIRST COLUMN of the DataFrame, not in the index.
+        self.img_names = csv_df.iloc[:, 0].values   # e.g. ['000001.jpg', ...]
+
+        att1 = "Wearing_Lipstick"
+        att2 = "Heavy_Makeup"
+        csv_df = csv_df.copy()
+        csv_df.loc[csv_df["Male"] == -1, "Male"] = 0
+        csv_df.loc[csv_df[att1] == -1, att1] = 0
+        csv_df.loc[csv_df[att2] == -1, att2] = 0
+        self.y = csv_df["Male"].values
+        self.bias1 = csv_df[att1].values
+        self.bias2 = csv_df[att2].values
+        self.transform = transform
+        self.get_path = get_path
+
+        data = {"labels": self.y, "biases1": self.bias1, "biases2": self.bias2}
+        df = pd.DataFrame(data)
+
+        cooccurrence_1 = pd.crosstab(df["labels"], df["biases1"], normalize="index")
+        cooccurrence_2 = pd.crosstab(df["labels"], df["biases2"], normalize="index")
+        df["biases_combined"] = df["biases1"] + df["biases2"]
+        cooccurrence_3 = pd.crosstab(
+            df["labels"], df["biases_combined"], normalize="index"
+        )
+
+        (
+            self.confusion_matrix_org,
+            self.confusion_matrix,
+            self.confusion_matrix_by,
+        ) = get_confusion_matrix(
+            num_classes=2,
+            targets=torch.from_numpy(self.y),
+            biases=torch.from_numpy(self.bias1),
+        )
+
+    def __getitem__(self, index):
+        img_path = os.path.join(self.data_dir, self.img_names[index])
+        img = Image.open(img_path)
+        img = self.transform(img) if self.transform else img
+
+        label = self.y[index]
+
+        return_values = [img, label, self.bias1[index], self.bias2[index]]
+        if self.get_path:
+            return_values.append(img_path)
+
+        return tuple(return_values)
+
+    def __len__(self):
+        return self.y.shape[0]
+
+
+def get_dataloaders(
+    data_dir, csv_dir, precrop=256, crop=224, bs=64, nw=4, split=0.9, twocrop=False
+):
+    transform_train = transforms.Compose(
+        [
+            transforms.Resize((crop, crop)),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+            transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        ]
+    )
+    if twocrop:
+        transform_cont_train = TwoCropTransform(transform_train)
+
+    transform_test = transforms.Compose(
+        [
+            transforms.Resize((crop, crop)),
+            transforms.ToTensor(),
+            transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        ]
+    )
+
+    df = pd.read_csv(
+        csv_dir,
+        sep=r"\s+",
+        skiprows=1,
+    )
+
+    train_set, test_set = train_test_split(df, train_size=split, random_state=42)
+
+    train_data = CelebaDataset(train_set, data_dir, transform_train)
+    test_data = CelebaDataset(test_set, data_dir, transform_test)
+    train_loader = DataLoader(
+        dataset=train_data, batch_size=bs, shuffle=True, num_workers=nw
+    )
+    test_loader = DataLoader(
+        dataset=test_data, batch_size=bs, shuffle=False, num_workers=nw
+    )
+    if twocrop:
+        cont_train_data = CelebaDataset(train_set, data_dir, transform_cont_train)
+        cont_train_loader = DataLoader(
+            dataset=cont_train_data, batch_size=bs, shuffle=True, num_workers=nw
+        )
+        return train_loader, cont_train_loader, test_loader
+    else:
+        return train_loader, test_loader
+
+
+================================================
+FILE: data/coco_dataloader2.py
+================================================
+import json
+import torch
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from PIL import Image
+import os
+import re
+
+# Gender-specific keywords
+male_keywords = ['male', 'boy', 'man', 'gentleman', 'boys', 'men', 'males', 'gentlemen', 'father', 'boyfriend']
+female_keywords = ['female', 'girl', 'woman', 'lady', 'girls', 'women', 'females', 'ladies', 'mother', 'girlfriend']
+
+# Select two object categories for bias
+bias_category_1 = ['sports ball', 'baseball bat', 'skateboard', 'suitcase', 'frisbee', 'skis', 'surfboard', 'tennis racket']
+bias_category_2 = ['oven', 'refrigerator', 'sink', 'cup', 'fork', 'knife', 'spoon', 'bowl']
+
+
+# Load COCO categories
+def load_coco_categories(instance_path):
+    with open(instance_path, 'r') as f:
+        data = json.load(f)
+    categories = {cat['id']: cat['name'] for cat in data['categories']}
+    return categories
+
+
+# Extract gender labels using captions
+def extract_gender_labels(captions_path):
+    with open(captions_path, 'r') as f:
+        data = json.load(f)
+    gender_labels = {}
+
+    for annotation in data['annotations']:
+        image_id = annotation['image_id']
+        caption = annotation['caption'].lower()
+        male_match = any(re.search(r'\b' + word + r'\b', caption) for word in male_keywords)
+        female_match = any(re.search(r'\b' + word + r'\b', caption) for word in female_keywords)
+
+        if male_match and not female_match:
+            label = 1
+        elif female_match and not male_match:
+            label = 0
+        else:
+            label = -1  # Ambiguous
+
+        if image_id not in gender_labels:
+            gender_labels[image_id] = []
+        gender_labels[image_id].append(label)
+
+    # Majority vote for final label
+    return {k: max(set(v), key=v.count) for k, v in gender_labels.items() if -1 not in v}
+
+
+# Extract bias labels from instance data
+def extract_bias_labels(instances_path, categories, gender_labels):
+    with open(instances_path, 'r') as f:
+        data = json.load(f)
+    bias_labels = {}
+
+    for ann in data['annotations']:
+        image_id = ann['image_id']
+        if image_id not in gender_labels:
+            continue
+
+        category_name = categories[ann['category_id']]
+        if image_id not in bias_labels:
+            bias_labels[image_id] = [0, 0]
+        if category_name in bias_category_1:
+            bias_labels[image_id][0] = 1
+        elif category_name in bias_category_2:
+            bias_labels[image_id][1] = 1
+
+    return bias_labels
+
+
+# Custom COCO Dataset
+class CocoGenderBiasDataset(Dataset):
+    def __init__(self, image_dir, captions_path, instances_path, transform=None):
+        self.image_dir = image_dir
+        self.transform = transform
+        self.categories = load_coco_categories(instances_path)
+        self.gender_labels = extract_gender_labels(captions_path)
+        self.bias_labels = extract_bias_labels(instances_path, self.categories, self.gender_labels)
+        self.image_ids = list(self.gender_labels.keys())
+
+    def __len__(self):
+        return len(self.image_ids)
+
+    def __getitem__(self, idx):
+        image_id = self.image_ids[idx]
+        img_path = os.path.join(self.image_dir, f"{image_id:012d}.jpg")
+        image = Image.open(img_path).convert('RGB')
+
+        if self.transform:
+            image = self.transform(image)
+
+        gender_label = self.gender_labels[image_id]
+        bias_label_1, bias_label_2 = self.bias_labels.get(image_id, [0, 0])
+        return image, gender_label, torch.tensor([bias_label_1, bias_label_2])
+
+
+# Print Dataset Statistics
+def print_dataset_stats(dataset):
+    gender_count = {0: 0, 1: 0}
+    bias_group_count = {(0, 0): 0, (0, 1): 0, (1, 0): 0, (1, 1): 0}
+
+    for _, gender, biases in dataset:
+        gender_count[gender] += 1
+        bias_tuple = tuple(biases.numpy())
+        bias_group_count[bias_tuple] += 1
+
+    print("Gender Distribution:")
+    print(f"  Female: {gender_count[0]} | Male: {gender_count[1]}")
+    print("\nBias Group Distribution (Bias1, Bias2):")
+    for key, value in bias_group_count.items():
+        print(f"  {key}: {value} images")
+
+
+# Data Loader and Transform
+transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+])
+
+
+def create_dataloader(image_dir, captions_path, instances_path,
+                      batch_size=64, shuffle=True, num_workers=4):
+    """
+    Create a DataLoader for COCO gender-bias dataset.
+
+    Args:
+        image_dir      : path to image folder (e.g. /home/lossfunc/coco/train2017)
+        captions_path  : path to captions JSON
+        instances_path : path to instances JSON
+        batch_size     : mini-batch size
+        shuffle        : whether to shuffle
+        num_workers    : DataLoader workers
+    """
+    dataset = CocoGenderBiasDataset(
+        image_dir=image_dir,
+        captions_path=captions_path,
+        instances_path=instances_path,
+        transform=transform
+    )
+    dataloader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=True,
+    )
+    print_dataset_stats(dataset)
+    return dataloaderimport json
+import torch
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from PIL import Image
+import os
+import re
+
+# Gender-specific keywords
+male_keywords = ['male', 'boy', 'man', 'gentleman', 'boys', 'men', 'males', 'gentlemen', 'father', 'boyfriend']
+female_keywords = ['female', 'girl', 'woman', 'lady', 'girls', 'women', 'females', 'ladies', 'mother', 'girlfriend']
+
+# Select two object categories for bias
+bias_category_1 = ['sports ball', 'baseball bat', 'skateboard', 'suitcase', 'frisbee', 'skis', 'surfboard', 'tennis racket']
+bias_category_2 = ['oven', 'refrigerator', 'sink', 'cup', 'fork', 'knife', 'spoon', 'bowl']
+
+
+# Load COCO categories
+def load_coco_categories(instance_path):
+    with open(instance_path, 'r') as f:
+        data = json.load(f)
+    categories = {cat['id']: cat['name'] for cat in data['categories']}
+    return categories
+
+
+# Extract gender labels using captions
+def extract_gender_labels(captions_path):
+    with open(captions_path, 'r') as f:
+        data = json.load(f)
+    gender_labels = {}
+
+    for annotation in data['annotations']:
+        image_id = annotation['image_id']
+        caption = annotation['caption'].lower()
+        male_match = any(re.search(r'\b' + word + r'\b', caption) for word in male_keywords)
+        female_match = any(re.search(r'\b' + word + r'\b', caption) for word in female_keywords)
+
+        if male_match and not female_match:
+            label = 1
+        elif female_match and not male_match:
+            label = 0
+        else:
+            label = -1  # Ambiguous
+
+        if image_id not in gender_labels:
+            gender_labels[image_id] = []
+        gender_labels[image_id].append(label)
+
+    # Majority vote for final label
+    return {k: max(set(v), key=v.count) for k, v in gender_labels.items() if -1 not in v}
+
+
+# Extract bias labels from instance data
+def extract_bias_labels(instances_path, categories, gender_labels):
+    with open(instances_path, 'r') as f:
+        data = json.load(f)
+    bias_labels = {}
+
+    for ann in data['annotations']:
+        image_id = ann['image_id']
+        if image_id not in gender_labels:
+            continue
+
+        category_name = categories[ann['category_id']]
+        if image_id not in bias_labels:
+            bias_labels[image_id] = [0, 0]
+        if category_name in bias_category_1:
+            bias_labels[image_id][0] = 1
+        elif category_name in bias_category_2:
+            bias_labels[image_id][1] = 1
+
+    return bias_labels
+
+
+# Custom COCO Dataset
+class CocoGenderBiasDataset(Dataset):
+    def __init__(self, image_dir, captions_path, instances_path, transform=None):
+        self.image_dir = image_dir
+        self.transform = transform
+        self.categories = load_coco_categories(instances_path)
+        self.gender_labels = extract_gender_labels(captions_path)
+        self.bias_labels = extract_bias_labels(instances_path, self.categories, self.gender_labels)
+        self.image_ids = list(self.gender_labels.keys())
+
+    def __len__(self):
+        return len(self.image_ids)
+
+    def __getitem__(self, idx):
+        image_id = self.image_ids[idx]
+        img_path = os.path.join(self.image_dir, f"{image_id:012d}.jpg")
+        image = Image.open(img_path).convert('RGB')
+
+        if self.transform:
+            image = self.transform(image)
+
+        gender_label = self.gender_labels[image_id]
+        bias_label_1, bias_label_2 = self.bias_labels.get(image_id, [0, 0])
+        return image, gender_label, torch.tensor([bias_label_1, bias_label_2])
+
+
+# Print Dataset Statistics
+def print_dataset_stats(dataset):
+    gender_count = {0: 0, 1: 0}
+    bias_group_count = {(0, 0): 0, (0, 1): 0, (1, 0): 0, (1, 1): 0}
+
+    for _, gender, biases in dataset:
+        gender_count[gender] += 1
+        bias_tuple = tuple(biases.numpy())
+        bias_group_count[bias_tuple] += 1
+
+    print("Gender Distribution:")
+    print(f"  Female: {gender_count[0]} | Male: {gender_count[1]}")
+    print("\nBias Group Distribution (Bias1, Bias2):")
+    for key, value in bias_group_count.items():
+        print(f"  {key}: {value} images")
+
+
+# Data Loader and Transform
+transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+])
+
+
+def create_dataloader(image_dir, captions_path, instances_path,
+                      batch_size=64, shuffle=True, num_workers=4):
+    """
+    Create a DataLoader for COCO gender-bias dataset.
+
+    Args:
+        image_dir      : path to image folder (e.g. /home/lossfunc/coco/train2017)
+        captions_path  : path to captions JSON
+        instances_path : path to instances JSON
+        batch_size     : mini-batch size
+        shuffle        : whether to shuffle
+        num_workers    : DataLoader workers
+    """
+    dataset = CocoGenderBiasDataset(
+        image_dir=image_dir,
+        captions_path=captions_path,
+        instances_path=instances_path,
+        transform=transform
+    )
+    dataloader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=True,
+    )
+    print_dataset_stats(dataset)
+    return dataloader
+
+
+================================================
+FILE: datasets/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: datasets/utils.py
+================================================
+"""
+datasets/utils.py
+Utility classes used by biased_mnist.py and celeba_org.py
+"""
+import torch
+import numpy as np
+
+
+class TwoCropTransform:
+    """Returns two augmented views of the same image."""
+    def __init__(self, transform):
+        self.transform = transform
+
+    def __call__(self, x):
+        return [self.transform(x), self.transform(x)]
+
+
+def get_confusion_matrix(num_classes, targets, biases):
+    """
+    Build the (num_classes x num_classes) confusion matrix between labels and biases.
+    Returns:
+        confusion_matrix_org : raw counts   (num_classes, num_classes)
+        confusion_matrix     : row-normalised P(bias | label)
+        confusion_matrix_by  : cell-normalised P(label, bias)
+    """
+    if isinstance(targets, torch.Tensor):
+        targets = targets.numpy()
+    if isinstance(biases, torch.Tensor):
+        biases = biases.numpy()
+
+    targets = np.asarray(targets, dtype=np.int64)
+    biases  = np.asarray(biases,  dtype=np.int64)
+
+    confusion_matrix_org = np.zeros((num_classes, num_classes), dtype=np.float32)
+    for t, b in zip(targets, biases):
+        confusion_matrix_org[t, b] += 1
+
+    # Row-normalise: P(bias | label)
+    row_sums = confusion_matrix_org.sum(axis=1, keepdims=True)
+    row_sums = np.where(row_sums == 0, 1, row_sums)
+    confusion_matrix = confusion_matrix_org / row_sums
+
+    # Cell-normalise: P(label, bias)  — used for per-sample weights
+    total = confusion_matrix_org.sum()
+    confusion_matrix_by = confusion_matrix_org / (total if total > 0 else 1)
+
+    return (
+        torch.tensor(confusion_matrix_org),
+        torch.tensor(confusion_matrix),
+        torch.tensor(confusion_matrix_by),
+    )
+
+
+def get_unsup_confusion_matrix(num_classes, targets, biases, marginals):
+    """
+    Unsupervised version — used when load_bias_feature=True.
+    """
+    if isinstance(targets, torch.Tensor):
+        targets = targets.numpy()
+    if isinstance(biases, torch.Tensor):
+        biases = biases.numpy()
+
+    targets = np.asarray(targets, dtype=np.int64)
+    biases  = np.asarray(biases,  dtype=np.int64)
+
+    confusion_matrix_org = np.zeros((num_classes, num_classes), dtype=np.float32)
+    for t, b in zip(targets, biases):
+        confusion_matrix_org[t, b] += 1
+
+    row_sums = confusion_matrix_org.sum(axis=1, keepdims=True)
+    row_sums = np.where(row_sums == 0, 1, row_sums)
+    confusion_matrix = confusion_matrix_org / row_sums
+
+    return (
+        torch.tensor(confusion_matrix_org),
+        torch.tensor(confusion_matrix),
+    )
+
+
+================================================
+FILE: utils/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: utils/logging.py
+================================================
+"""utils/logging.py — matches GMBM's utils/logging.py"""
+import logging
+import os
+
+
+def set_logging(exp_name: str, level: str, save_path: str):
+    log_level = getattr(logging, level.upper(), logging.INFO)
+    os.makedirs(save_path, exist_ok=True)
+    log_file = os.path.join(save_path, f"{exp_name}.log")
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        handlers=[
+            logging.FileHandler(log_file),
+            logging.StreamHandler(),
+        ],
+    )
+
+
+================================================
+FILE: utils/utils.py
+================================================
+"""
+utils/utils.py
+Shared utilities — exact parity with GMBM's utils/utils.py
+"""
+import os
+import random
+import numpy as np
+import torch
+from itertools import product as iproduct
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Reproducibility
+# ══════════════════════════════════════════════════════════════════════════════
+
+def set_seed(seed: int):
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Meters — identical to GMBM
+# ══════════════════════════════════════════════════════════════════════════════
+
+class AverageMeter:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.val = self.avg = self.sum = self.count = 0
+
+    def update(self, val, n=1):
+        self.val    = val
+        self.sum   += val * n
+        self.count += n
+        self.avg    = self.sum / self.count
+
+
+class MultiDimAverageMeter:
+    """
+    Per-(class, bias) accuracy tracker.
+    Exactly mirrors GMBM's MultiDimAverageMeter:
+      get_unbiased_acc() — mean over all valid (class, bias) cells  (CMNIST)
+      get_mean()         — full (C, C) matrix returned               (CelebA)
+    """
+
+    def __init__(self, dims):
+        self.dims = dims
+        self.cum  = torch.zeros(dims, dtype=torch.float)
+        self.cnt  = torch.zeros(dims, dtype=torch.float)
+
+    def add(self, correct: torch.Tensor, attrs: torch.Tensor):
+        """
+        correct : (B,) long tensor  — 1 if prediction correct, 0 otherwise
+        attrs   : (B, 2) long tensor — [:,0] = class label, [:,1] = bias label
+        """
+        for c, a in zip(correct, attrs):
+            self.cum[a[0], a[1]] += c.item()
+            self.cnt[a[0], a[1]] += 1
+
+    def get_unbiased_acc(self) -> torch.Tensor:
+        """Mean accuracy across all non-empty (label, bias) cells — CMNIST."""
+        valid    = self.cnt > 0
+        per_cell = self.cum[valid] / self.cnt[valid]
+        return per_cell.mean()
+
+    def get_mean(self) -> torch.Tensor:
+        """
+        Returns the full (C, C) per-cell accuracy matrix — CelebA.
+        Empty cells get 0.
+        """
+        valid = self.cnt > 0
+        out   = torch.zeros_like(self.cum)
+        out[valid] = self.cum[valid] / self.cnt[valid]
+        return out
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Accuracy helper — identical to GMBM
+# ══════════════════════════════════════════════════════════════════════════════
+
+def accuracy(output, target, topk=(1,)):
+    with torch.no_grad():
+        maxk = max(topk)
+        bs   = target.size(0)
+        _, pred = output.topk(maxk, 1, True, True)
+        pred    = pred.t()
+        correct = pred.eq(target.view(1, -1).expand_as(pred))
+        res = []
+        for k in topk:
+            ck = correct[:k].reshape(-1).float().sum(0, keepdim=True)
+            res.append(ck.mul_(100.0 / bs))
+        return res
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Checkpoint helpers — identical to GMBM
+# ══════════════════════════════════════════════════════════════════════════════
+
+def save_model(model, optimizer, opt, epoch, save_file):
+    os.makedirs(os.path.dirname(save_file), exist_ok=True)
+    torch.save({
+        "model":     model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "epoch":     epoch,
+        "opt":       vars(opt) if not isinstance(opt, dict) else opt,
+    }, save_file)
+
+
+def load_model(path):
+    ckpt = torch.load(path, map_location="cpu")
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        return ckpt["model"]
+    return ckpt
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Logging helper — identical to GMBM
+# ══════════════════════════════════════════════════════════════════════════════
+
+def pretty_dict(**kwargs) -> dict:
+    return {
+        k: f"{v:.4f}" if isinstance(v, float) else v
+        for k, v in kwargs.items()
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Bias metrics — exact parity with GMBM
+# ══════════════════════════════════════════════════════════════════════════════
+
+def compute_bias(labels, bias1, bias2):
+    """
+    Enumerate (group, attribute-subset) co-occurrence counts.
+    Verbatim from GMBM's compute_bias().
+    """
+    bias_counts = {}
+    for g in np.unique(labels):
+        for a1, a2 in iproduct([True, False], repeat=2):
+            if not (a1 or a2):
+                continue
+
+            if a1 and a2:
+                subset = list(zip(bias1, bias2))
+            elif a1:
+                subset = list(zip(bias1, [None] * len(bias2)))
+            else:
+                subset = list(zip([None] * len(bias1), bias2))
+
+            for a in set(subset):
+                count = np.sum(
+                    (labels == g) & (np.array(subset) == a).all(axis=1)
+                )
+                bias_counts[(g, a)] = count
+
+    return bias_counts
+
+
+def compute_maba(preds, labels_train, bias1_train, bias2_train,
+                 labels_eval, bias1_eval, bias2_eval):
+    """
+    Base MABA — exact parity with GMBM's compute_maba().
+
+    FIX: condition is train_bias > (100 / n_classes), NOT (1 / n_classes).
+    train_bias is already multiplied by 100 (it's a percentage), so the
+    uniform baseline for 2 classes is 50.0, not 0.5.
+
+    Returns: (avg_abs_delta, var_delta, n_qualifying_groups)
+    """
+    bias_train = compute_bias(labels_train, bias1_train, bias2_train)
+    bias_test  = compute_bias(preds,        bias1_eval,  bias2_eval)
+
+    uniq_train = np.unique(labels_train)
+    uniq_preds = np.unique(preds)
+
+    train_totals = {}
+    for _, a in bias_train:
+        train_totals[a] = sum(bias_train.get((g, a), 0) for g in uniq_train)
+
+    test_totals = {}
+    for _, a in bias_test:
+        test_totals[a] = sum(bias_test.get((g, a), 0) for g in uniq_preds)
+
+    delta_gm = {}
+    for key in bias_train:
+        _, attr_set = key
+        train_num   = bias_train[key]
+        train_denom = train_totals.get(attr_set, 1) or 1
+        train_bias  = (train_num / train_denom) * 100
+
+        test_num    = bias_test.get(key, 0)
+        test_denom  = test_totals.get(attr_set, 1) or 1
+        test_bias   = (test_num / test_denom) * 100
+
+        # CORRECTED: train_bias is in % so threshold is 100/n_classes (e.g. 50.0 for binary)
+        if train_bias > (100 / len(uniq_train)):
+            delta_gm[key] = test_bias - train_bias
+
+    vals        = list(delta_gm.values())
+    avg_abs     = float(np.mean(np.abs(vals))) if vals else 0.0
+    var_        = float(np.var(vals))           if vals else 0.0
+    return avg_abs, var_, len(vals)
+
+
+def compute_maba_weighted(preds, labels_train, bias1_train, bias2_train,
+                          labels_eval, bias1_eval, bias2_eval):
+    """
+    MABA with weighted averaging — exact parity with GMBM's compute_maba_weighted().
+
+    FIX: same threshold correction as compute_maba above.
+
+    Returns: (weighted_avg, np.nan)
+    """
+    bias_train = compute_bias(labels_train, bias1_train, bias2_train)
+    bias_test  = compute_bias(preds,        bias1_eval,  bias2_eval)
+
+    uniq_train = np.unique(labels_train)
+    uniq_preds = np.unique(preds)
+
+    train_totals = {}
+    for _, a in bias_train:
+        train_totals[a] = sum(bias_train.get((g, a), 0) for g in uniq_train)
+
+    test_totals = {}
+    for _, a in bias_test:
+        test_totals[a] = sum(bias_test.get((g, a), 0) for g in uniq_preds)
+
+    delta_gm = {}
+    for key in bias_train:
+        _, attr_set = key
+        train_num   = bias_train[key]
+        train_denom = train_totals.get(attr_set, 1) or 1
+        train_bias  = (train_num / train_denom) * 100
+
+        test_num    = bias_test.get(key, 0)
+        test_denom  = test_totals.get(attr_set, 1) or 1
+        test_bias   = (test_num / test_denom) * 100
+
+        # CORRECTED: threshold is 100/n_classes
+        if train_bias > (100 / len(uniq_train)):
+            delta_gm[key] = test_bias - train_bias
+
+    weighted_sum = 0.0
+    total_support = 0
+    for key, delta in delta_gm.items():
+        attr_set    = key[1]
+        denom       = train_totals.get(attr_set, 1) or 1
+        weighted_sum  += np.abs(delta) * denom
+        total_support += denom
+
+    avg = weighted_sum / total_support if total_support > 0 else 0.0
+    return avg, float("nan")
+
+
+def compute_maba_threshold(preds, labels_train, bias1_train, bias2_train,
+                           labels_eval, bias1_eval, bias2_eval,
+                           min_support: int = 5):
+    """
+    MABA with minimum support threshold — exact parity with GMBM's
+    compute_maba_with_threshold().
+
+    FIX: same threshold correction as compute_maba above.
+
+    Returns: (avg_abs_delta, var_delta)
+    """
+    bias_train = compute_bias(labels_train, bias1_train, bias2_train)
+    bias_test  = compute_bias(preds,        bias1_eval,  bias2_eval)
+
+    uniq_train = np.unique(labels_train)
+    uniq_preds = np.unique(preds)
+
+    train_totals = {}
+    for _, a in bias_train:
+        train_totals[a] = sum(bias_train.get((g, a), 0) for g in uniq_train)
+
+    test_totals = {}
+    for _, a in bias_test:
+        test_totals[a] = sum(bias_test.get((g, a), 0) for g in uniq_preds)
+
+    delta_gm = {}
+    for key in bias_train:
+        _, attr_set = key
+        train_num   = bias_train[key]
+        train_denom = train_totals.get(attr_set, 1) or 1
+        train_bias  = (train_num / train_denom) * 100
+
+        test_num    = bias_test.get(key, 0)
+        test_denom  = test_totals.get(attr_set, 1) or 1
+        test_bias   = (test_num / test_denom) * 100
+
+        # CORRECTED: threshold is 100/n_classes
+        if train_denom >= min_support and train_bias > (100 / len(uniq_train)):
+            delta_gm[key] = test_bias - train_bias
+
+    vals    = [v for v in delta_gm.values() if v is not None]
+    avg_abs = float(np.mean(np.abs(vals))) if vals else 0.0
+    var_    = float(np.var(vals)) if len(vals) > 1 else 0.0
+    return avg_abs, var_
+
+
+def compute_sba(preds, labels_eval, bias1_eval, bias2_eval):
+    """
+    Scaled Bias Amplification — exact parity with GMBM's compute_sba().
+    Uses TEST labels (not train) as the actual distribution baseline.
+    scale_factor = 1 / (sqrt(denom) + 1e-6)
+
+    Returns: (avg_sba, delta_sba_dict)
+    """
+    bias_actual = compute_bias(labels_eval, bias1_eval, bias2_eval)
+    bias_model  = compute_bias(preds,       bias1_eval, bias2_eval)
+
+    uniq = np.unique(labels_eval)
+    totals_actual = {}
+    for _, a in bias_actual:
+        totals_actual[a] = sum(bias_actual.get((g, a), 0) for g in uniq)
+
+    delta_sba = {}
+    for key in bias_actual:
+        _, attr_set  = key
+        actual_num   = bias_actual[key]
+        model_num    = bias_model.get(key, 0)
+        denom        = totals_actual.get(attr_set, 1) or 1
+
+        actual_bias  = (actual_num / denom) * 100
+        model_bias_  = (model_num  / denom) * 100
+        delta        = model_bias_ - actual_bias
+        scale_factor = 1.0 / (np.sqrt(denom) + 1e-6)
+        delta_sba[key] = delta * scale_factor
+
+    avg_sba = float(np.mean(np.abs(list(delta_sba.values()))))
+    return avg_sba, delta_sba
+
